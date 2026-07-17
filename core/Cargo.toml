@@ -1,0 +1,45 @@
+[package]
+name = "axiom-sdk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "AXIOM SDK core — pure protocol logic, zero IO. See docs/AXIOM_YellowPaper_SDK.md"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+std = [
+    "axiom-core-logic/std",
+    "axiom-denomination/std",
+    "axiom-errors/std",
+    "blake3/std",
+    "ed25519-dalek/std",
+    "serde/std",
+    "serde_json/std",
+    "hex/std",
+    "base64/std",
+]
+# Genesis claim flow — NEVER enable in production builds.
+test-genesis = []
+# Raw protocol access for adversarial testing — NEVER in production.
+debug = []
+# Dev mode — bypasses G1 compile guard. NEVER in production.
+dev-mode = ["axiom-core-logic/dev-mode"]
+
+[dependencies]
+axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a", default-features = false }
+axiom-denomination = { git = "https://github.com/AXIOM-Origin-Validator/axiom-lib", tag = "lib-v3.3.0", default-features = false }
+axiom-errors = { workspace = true }
+blake3 = { workspace = true }
+ed25519-dalek = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+tiny-keccak = { workspace = true }
+ciborium = { workspace = true }
+
+[dev-dependencies]

@@ -1,0 +1,37 @@
+[package]
+name = "axiom-sdk-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "AXIOM SDK Python binding (PyO3) — pip install axiom-sdk"
+
+[lib]
+name = "axiom_sdk_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+axiom-sdk-core = { path = "../core" }
+axiom-sdk = { path = "../client" }
+axiom-sdk-transports = { path = "../transports" }
+axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a" }
+pyo3 = { version = "0.24", features = ["extension-module"] }
+hex = { workspace = true }
+ciborium = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+
+# The Python wheel is a TEST-ONLY artifact (soak harness + e2e bindings),
+# never shipped to end users — so `chaos` is DEFAULT-ON here. The existing
+# `maturin build -m sdk/python/Cargo.toml` (no --no-default-features) picks
+# it up automatically; Linux never has to touch an SDK feature flag. This
+# does NOT leak into the shipped Mac wallet: the release DMG builds
+# `cargo build -p axiom-sdk-ffi` (package-scoped — axiom-sdk-python is not
+# in that graph), so no feature unification reaches the ffi.
+[features]
+default = ["chaos"]
+dev-mode = ["axiom-sdk/dev-mode"]
+# Fault-injection hooks for the soak harness + scar_consent_e2e.py
+# (AXIOM_CHAOS_* / AXIOM_OODS_INJECT env vars). See sdk/client Cargo.toml `chaos`.
+chaos = ["axiom-sdk/chaos"]

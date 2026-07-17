@@ -1,0 +1,66 @@
+[workspace]
+
+[package]
+name = "axiom-sdk-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+authors = ["AXIOM Project"]
+description = "AXIOM SDK — wasm-bindgen browser bindings for axiom-sdk-core"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+axiom-sdk-core = { path = "../core", default-features = false }
+axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a", default-features = false }
+axiom-denomination = { git = "https://github.com/AXIOM-Origin-Validator/axiom-lib", tag = "lib-v3.3.0" }
+
+# In-browser Core execution (CL1/CL5). The SAME canonical ELF every client
+# runs, executed by the WASM-compiled RISC-V interpreter — see
+# docs/AXIOM_DESIGN_WasmClient.md §2. `wasm` = riscv-interpreter + spin,
+# validator-only state stripped. default-features off keeps cranelift-JIT
+# (native-only) out of the WASM build.
+axiom-dmap-vm = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a", default-features = false, features = ["wasm"] }
+# no_std Mutex for the process-global AVM handle (browser is single-threaded).
+spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex"] }
+
+# WASM bindings
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "console", "Window", "Crypto",
+] }
+serde-wasm-bindgen = "0.6"
+
+# Serialization (matches webclient versions to dedupe)
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+ciborium = { version = "0.2", default-features = false }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+
+# Crypto for the in-browser DMAP attestation (CL1/CL5 execute_and_attest).
+# Versions match the workspace + axiom-dmap-vm so the DmapAttestation /
+# SigningKey types unify across crates. no_std (alloc).
+blake3 = { version = "1.5", default-features = false }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["alloc"] }
+
+# Random (browser CSPRNG via Web Crypto API)
+getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[features]
+# Pre-mainnet builds default to dev-mode so the G1 wallet-identity compile
+# guard does not fire. Disable explicitly for mainnet release builds:
+#   cargo build --release --no-default-features
+default = ["dev-mode"]
+dev-mode = ["axiom-sdk-core/dev-mode", "axiom-core-logic/dev-mode"]
+# Genesis claim flow. NEVER enable in production browser builds.
+test-genesis = ["axiom-sdk-core/test-genesis"]
+
+[profile.release]
+opt-level = "s"
+lto = true

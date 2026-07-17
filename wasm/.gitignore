@@ -1,0 +1,7 @@
+# axiom-sdk-wasm is a pure SDK binding crate — no app, no bundled wasm.
+# The web wallet app (apps/webclient) compiles this crate and collects the
+# output there. If anyone runs wasm-pack in-place, keep the artifacts out.
+/target
+/pkg
+/pkg-nomod
+/dist

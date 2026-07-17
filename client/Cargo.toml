@@ -1,0 +1,49 @@
+[package]
+name = "axiom-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "AXIOM SDK — official client library. See docs/AXIOM_YellowPaper_SDK.md"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "axiom-cli"
+path = "src/cli.rs"
+
+[features]
+default = ["std"]
+std = ["axiom-sdk-core/std"]
+test-genesis = ["axiom-sdk-core/test-genesis"]
+debug = ["axiom-sdk-core/debug"]
+dev-mode = ["axiom-sdk-core/dev-mode"]
+# Fault-injection / chaos hooks (AXIOM_CHAOS_* + AXIOM_OODS_INJECT env vars).
+# DEFAULT-OFF so a release build physically cannot honor them — the code is
+# not compiled in. Enabled ONLY by dev/test/soak builds (Mac dev build.sh /
+# build-dev-app.sh pass --features chaos; the Python wheel + axiom-env soak
+# builds must too). NEVER add to `default`. See the hooks in
+# src/nabla.rs (register-fail) and src/send.rs (OODS inject, die-at-hop).
+chaos = []
+
+[dependencies]
+axiom-sdk-core = { path = "../core" }
+axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a" }
+axiom-dmap-vm = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a", default-features = false, features = ["std", "riscv-interpreter", "cranelift-jit-backend", "dev-mode"] }
+getrandom = "0.2"
+blake3 = { workspace = true }
+ed25519-dalek = { workspace = true }
+ciborium = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+axiom-errors = { workspace = true, features = ["std"] }

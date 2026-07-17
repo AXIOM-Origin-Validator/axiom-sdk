@@ -1,0 +1,56 @@
+[package]
+name = "axiom-sdk-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+name = "axiom_sdk_ffi"
+
+[features]
+# Forwards the SDK fault-injection hooks. DEFAULT-OFF: the release DMG
+# build (release-dmg.sh) omits it → the Mac wallet binary cannot honor
+# AXIOM_CHAOS_* env vars. The dev builds (build.sh / build-dev-app.sh)
+# pass --features chaos. The Swift fault-injection UI is separately gated
+# behind #if DEBUG, which aligns (dev = swift build [debug], release =
+# swift build -c release). NEVER default-on.
+chaos = ["axiom-sdk/chaos"]
+
+[dependencies]
+axiom-sdk = { path = "../client" }
+axiom-sdk-core = { path = "../core" }
+axiom-sdk-transports = { path = "../transports" }
+uniffi = { version = "0.28", features = ["cli"] }
+thiserror = "1"
+ciborium = { workspace = true }
+serde_json = { workspace = true }
+# `sdk_loaded_core_id` hex-encodes the 32-byte BLAKE3 for display.
+hex = { workspace = true }
+# `axiom_core_logic::version::CANONICAL_CORE_ID` lives here.
+axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a" }
+# Canonical AXC/L$/atom formatters. Mac wallet's Swift formatBalance
+# and formatAxcOnly used to duplicate this logic in Swift, drifted,
+# and hit an Int32/UInt64 underflow (0.842 AXC rendered as
+# "0.-169934592 AXC" — 2026-05-26 tester report). Now the Swift
+# formatters delegate to `format_axc` / `format_ldollar` exposed by
+# this crate via the FFI free functions below.
+axiom-denomination = { git = "https://github.com/AXIOM-Origin-Validator/axiom-lib", tag = "lib-v3.3.0" }
+
+# UNCLE SAM bilateral notification protocol — sealed-and-signed
+# NotifyCheques exchanged peer-to-peer between bank UNCLE SAM clients.
+# Mac binds these four FFI calls (load_operator_key / wrap / unwrap /
+# peek_signer) to avoid reimplementing PGP envelope semantics in Swift.
+axiom-pgp-envelope = { git = "https://github.com/AXIOM-Origin-Validator/axiom-uncle", tag = "uncle-v3.3.0" }
+
+# UNCLE SAM peer-to-peer wire types + canonical-bytes helper. Mac binds
+# `unclesam_wire_notify_cheques_canonical_bytes` so the ed25519
+# signature input layout is never reimplemented in Swift — that
+# reimplementation is the single most likely source of future
+# sender_signature verification mismatches.
+axiom-unclesam-wire = { git = "https://github.com/AXIOM-Origin-Validator/axiom-uncle", tag = "uncle-v3.3.0" }
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/uniffi_bindgen.rs"
