@@ -24,6 +24,18 @@
 //!
 //! Carriers process in name order by default. Sorting in lexical
 //! order = sorting by emission time = standard FIFO behavior.
+//!
+//! **The carrier sidecar (2026-09-13, `AXIOM_DESIGN_CarrierHandoff.md` §9.3).**
+//! For an envelope addressed to a known validator, `write_outbox_eml_for`
+//! also writes `<same stem>.carriers` — JSON `{"validator_id": "<hex>",
+//! "carriers": ["email:…", "tot:…"]}`, the validator's advertised carriers
+//! from the SDK's table — so a transport can choose HOW to move the
+//! envelope without linking the SDK (`AXIOM_DESIGN_CarrierBoundary.md`
+//! §4.4). It is a SIDECAR, never a header: a header ships, and YPX-023
+//! rule 1 forbids client-facing traffic that identifies the protocol; the
+//! sidecar never leaves the disk. Written BEFORE the `.eml` so any transport
+//! that sees the envelope can rely on it. A transport must skip it in the
+//! scan (it is not an envelope) and move it with its `.eml`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -76,4 +88,73 @@ pub fn write_outbox_eml<S: Storage>(
     storage.rename(&tmp_path, &final_path)?;
 
     Ok(filename)
+}
+
+/// `write_outbox_eml` plus the carrier sidecar (module doc). `carriers` are
+/// the target validator's advertised URIs; an empty list writes no sidecar,
+/// which a transport reads as "email, as before".
+pub fn write_outbox_eml_for<S: Storage>(
+    storage: &S,
+    wallet_dir: &str,
+    validator_id: &[u8; 32],
+    carriers: &[String],
+    email_bytes: &[u8],
+) -> SdkResult<String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| SdkError::fatal(
+            ErrorCode::InternalError,
+            format!("system clock before epoch: {}", e),
+        ))?
+        .as_micros();
+    let stem = format!("{}.{}", now, Uuid::new_v4());
+
+    storage.mkdir_p(&format!("{}/outbox/new", wallet_dir))?;
+    storage.mkdir_p(&format!("{}/outbox/tmp", wallet_dir))?;
+
+    if !carriers.is_empty() {
+        let sidecar = format!(
+            "{{\"validator_id\":\"{}\",\"carriers\":[{}]}}\n",
+            hex::encode(validator_id),
+            carriers.iter()
+                .map(|c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\"")))
+                .collect::<Vec<_>>().join(","),
+        );
+        let tmp = format!("{}/outbox/tmp/{}.carriers", wallet_dir, stem);
+        let fin = format!("{}/outbox/new/{}.carriers", wallet_dir, stem);
+        storage.write_atomic(&tmp, sidecar.as_bytes())?;
+        storage.rename(&tmp, &fin)?;
+    }
+    let filename = format!("{}.eml", stem);
+    let tmp_path = format!("{}/outbox/tmp/{}", wallet_dir, filename);
+    let final_path = format!("{}/outbox/new/{}", wallet_dir, filename);
+    storage.write_atomic(&tmp_path, email_bytes)?;
+    storage.rename(&tmp_path, &final_path)?;
+    Ok(filename)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_lands_beside_the_envelope_and_only_when_carriers_are_known() {
+        let dir = std::env::temp_dir().join(format!("axiom_outbox_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let st = crate::FsStorage::new();
+        let vid = [0xABu8; 32];
+        let name = write_outbox_eml_for(&st, d, &vid,
+            &["email:alpha@trustmesh.org".to_string(), "tot:h:7400".to_string()],
+            b"From: a\r\nTo: b\r\n\r\nx\r\n").unwrap();
+        let stem = name.strip_suffix(".eml").unwrap();
+        let side = std::fs::read_to_string(format!("{}/outbox/new/{}.carriers", d, stem)).unwrap();
+        assert!(side.contains(&hex::encode(vid)) && side.contains("tot:h:7400"), "{side}");
+        assert!(std::path::Path::new(&format!("{}/outbox/new/{}", d, name)).exists());
+        // no carriers known -> no sidecar
+        let name2 = write_outbox_eml_for(&st, d, &vid, &[], b"x").unwrap();
+        let stem2 = name2.strip_suffix(".eml").unwrap();
+        assert!(!std::path::Path::new(&format!("{}/outbox/new/{}.carriers", d, stem2)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

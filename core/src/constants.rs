@@ -27,7 +27,6 @@ pub const K_MIN: u8 = 3;
 pub const K_MAX: u8 = 5;
 
 /// FACT chain compression trigger depth.
-pub const FACT_COMPRESS_TRIGGER: usize = 5;
 
 /// FACT chain maximum depth (hard reject).
 pub const FACT_MAX_DEPTH: usize = 8;

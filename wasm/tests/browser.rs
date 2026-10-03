@@ -57,3 +57,58 @@ fn create_with_js_storage_exact_app_path() {
     let status = w.status().expect("status");
     assert!(!status.is_undefined() && !status.is_null());
 }
+
+// CL1 worker offload boundary (KI: the worker path dropped fact_certificates).
+// A page `cl1` declaring 7 params is offloaded to and receives the CBOR
+// `Vec<VBCProofBundle>` as its 7th argument; one declaring fewer (a stale page
+// that would drop the certificates) is never called — the driver then runs
+// CL1 in-process on the full inputs.
+#[wasm_bindgen(inline_js = r#"
+export function makeCl1Transport(arity) {
+  const t = { called: 0 };
+  // Echo [arguments.length, ...7th argument] so the test sees both.
+  const echo = function () {
+    t.called++;
+    const certs = arguments[6] || new Uint8Array(0);
+    return Promise.resolve(new Uint8Array([arguments.length, ...certs]));
+  };
+  t.cl1 = arity >= 7
+    ? function (a, b, c, d, e, f, g) { return echo.apply(null, arguments); }
+    : function (a, b, c, d, e, f) { return echo.apply(null, arguments); };
+  return t;
+}
+export function cl1Called(t) { return t.called; }
+"#)]
+extern "C" {
+    fn makeCl1Transport(arity: u32) -> JsValue;
+    fn cl1Called(t: &JsValue) -> u32;
+}
+
+#[wasm_bindgen_test]
+async fn cl1_offload_carries_fact_certificates_as_the_seventh_arg() {
+    let obj = makeCl1Transport(7);
+    let t = axiom_sdk_wasm::JsAsyncTransport::new(obj.clone());
+    let certs: Vec<axiom_core_logic::types::VBCProofBundle> = Vec::new();
+    let out = t
+        .run_cl1(b"tx", b"state", None, None, &[7u8; 32], 1, &certs)
+        .await
+        .expect("offload")
+        .expect("a 7-param cl1 is offloaded to");
+    assert_eq!(cl1Called(&obj), 1);
+    assert_eq!(out[0], 7, "cl1 receives all 7 arguments");
+    let mut want = Vec::new();
+    ciborium::ser::into_writer(&certs, &mut want).unwrap();
+    assert_eq!(&out[1..], &want[..], "7th argument = CBOR fact_certificates");
+    let back: Vec<axiom_core_logic::types::VBCProofBundle> =
+        ciborium::de::from_reader(&out[1..]).expect("decodes as cl1Run decodes it");
+    assert!(back.is_empty());
+}
+
+#[wasm_bindgen_test]
+async fn cl1_offload_refuses_a_page_closure_that_drops_fact_certificates() {
+    let obj = makeCl1Transport(6);
+    let t = axiom_sdk_wasm::JsAsyncTransport::new(obj.clone());
+    let r = t.run_cl1(b"tx", b"state", None, None, &[7u8; 32], 1, &[]).await.expect("no error");
+    assert!(r.is_none(), "a 6-param cl1 must not be offloaded to (in-process fallback)");
+    assert_eq!(cl1Called(&obj), 0, "the stale closure is never called");
+}

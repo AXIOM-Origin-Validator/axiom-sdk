@@ -142,6 +142,17 @@ pub enum RegistrationStatus {
     Pending(PendingReason),
     /// Registration not attempted (no Nabla addresses configured).
     Skipped,
+    /// HARD refusal — Nabla's SMT cannot accept this register and never will.
+    /// Distinct from `Pending` (transient/retryable). The register path does
+    /// NOT currently emit this: a state-conflict (`StateMismatch` /
+    /// `DoubleSpendDetected`) marks `needs_resync` + returns `Pending` for
+    /// EVERY caller (byte-identical across send / redeem / HAL / heal /
+    /// settlement), and the §12.3 Ark fork-loser is detected at the Ark settle
+    /// layer via `needs_resync()` — NOT here in the shared register path. The
+    /// variant + its match arms are retained for exhaustiveness (and a future
+    /// caller that wants a hard-refusal signal). The String carries the reject
+    /// detail if it is ever produced.
+    Refused(String),
 }
 
 /// Classify a Nabla rejection `detail` string as a STATE DIVERGENCE — i.e.
@@ -187,11 +198,18 @@ pub fn register_with_nabla<S: Storage, P: Platform, N: NablaTransport>(
     new_state: &[u8],
     witness_sigs: &[ciborium::Value],
     tx_amount: u64,
-    canonical_receipt: Option<&axiom_core_logic::types::Receipt>,
+    // The canonical Receipt the k signatures signed. Not optional since
+    // ForkSettlement wave 2a: the "skeleton" receipt a `None` used to ship can
+    // never pass Nabla's door step 5b′, so it is unrepresentable here.
+    canonical_receipt: &axiom_core_logic::types::Receipt,
+    // ForkSettlement wave 2a — the leg this register announces
+    // (`LegPreimage::send_of(&tx)` for every send-shaped tx, `Redeem` for a
+    // CL5 redeem). Nabla recomputes the k-signed commitment/txid from it.
+    preimage: &axiom_core_logic::nabla_wire::LegPreimage,
     // YPX-001 §1.5.1a: Some(target) on the burn send's register.
     burn_target_tx_id: Option<[u8; 32]>,
 ) -> RegistrationStatus {
-    register_with_nabla_inner(wallet, nabla, nabla_addresses, txid, old_state, new_state, witness_sigs, tx_amount, canonical_receipt, false, false, false, None, None, burn_target_tx_id)
+    register_with_nabla_inner(wallet, nabla, nabla_addresses, txid, old_state, new_state, witness_sigs, tx_amount, canonical_receipt, preimage, false, false, false, None, burn_target_tx_id, None)
 }
 
 /// Register with Nabla for a SUPPLEMENTAL (delayed) registration — the
@@ -211,6 +229,56 @@ pub fn register_with_nabla<S: Storage, P: Platform, N: NablaTransport>(
 /// `Pending` so the caller KEEPS the pending entry — the next sweep hits
 /// Nabla's idempotent lost-ACK arm, which re-signs a fresh confirmation.
 #[allow(clippy::too_many_arguments)]
+/// KI#184 — soak chaos gate: force a register failure only on a transition's
+/// FIRST attempt. `is_retry` is a supplemental re-register or a transition that
+/// already has a pending entry; those must be allowed through so the
+/// supplemental sweep can drain (the path `--reregister-rate` exists to test).
+/// Pure so it is testable without the `chaos` feature.
+#[cfg_attr(not(feature = "chaos"), allow(dead_code))]
+fn chaos_should_force_fail(is_retry: bool, roll_hits: bool) -> bool {
+    roll_hits && (!is_retry || chaos_fail_retries_too())
+}
+
+/// ⚠ TEST-ONLY, OFF BY DEFAULT, AND IT RE-CREATES A BUG ON PURPOSE.
+///
+/// `AXIOM_CHAOS_NABLA_REGISTER_FAIL_RETRIES=1` makes the register chaos hook
+/// fail the sweep's RETRIES as well as the first attempt, so a link can be held
+/// unresolved across later operations.
+///
+/// KI#184 exempted retries for a good reason: failing every one left a wallet
+/// permanently unregisterable and wedged wallets whose scar was unaffordable to
+/// burn (soak_r15, wallet 004). That protection stays ON for everything that
+/// does not opt in.
+///
+/// WHY AN OPT-OUT EXISTS AT ALL (the owner's ruling 2026-09-17). The gate needs a
+/// sender holding TWO unresolved links at once, to keep the TRANSITIVE clause
+/// of YPX-001 §1.5.1a under test (the receiver inherits the sender's OLDER
+/// unresolved link, not only the cheque's own origin). With retries exempt,
+/// the sweep resolves link #1 while send #2 is in flight and the wallet never
+/// holds two — measured 2026-09-17.
+/// ~~"the cheque being redeemed is EXCLUDED from what it inherits, so the
+/// sender needs a second, older unresolved link for anything to be
+/// inherited"~~ — STALE since ForkSettlement (2026-09-28): Core's
+/// `fact::cl5_inherited_scar_txids` → `compute_inherited_scar_txids` now
+/// INCLUDES the cheque's own txid unless its origin is SETTLED
+/// (`origin_settled_cl5`), so ONE force-failed send already gives the receiver
+/// an inherited scar; the second link exists only for the transitive case.
+///
+/// Scope is deliberately narrow: only `tests/ypx001_inherited_scar_gate.py`
+/// sets it, only for the window in which it needs the two links, and it is
+/// compiled under the `chaos` feature that never ships in a release build.
+#[cfg_attr(not(feature = "chaos"), allow(dead_code))]
+fn chaos_fail_retries_too() -> bool {
+    #[cfg(feature = "chaos")]
+    {
+        return std::env::var("AXIOM_CHAOS_NABLA_REGISTER_FAIL_RETRIES")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+    }
+    #[cfg(not(feature = "chaos"))]
+    false
+}
+
 pub fn register_with_nabla_supplemental<S: Storage, P: Platform, N: NablaTransport>(
     wallet: &mut Wallet<S, P>,
     nabla: &N,
@@ -220,25 +288,44 @@ pub fn register_with_nabla_supplemental<S: Storage, P: Platform, N: NablaTranspo
     new_state: &[u8],
     witness_sigs: &[ciborium::Value],
     is_genesis_claim: bool,
+    // KI#185 — the canonical Receipt this transition's k=3 signatures signed,
+    // carried on the queued entry. WITHOUT it the call shipped the legacy
+    // skeleton K3Receipt (zeroed state_hash / commitment_hash / wallet_seq /
+    // epoch) and Nabla refused every retry: "invalid k=3 receipt: signature
+    // verification failed" (measured on every sweep of soak_r15 and soak_r16).
+    canonical_receipt: &axiom_core_logic::types::Receipt,
+    // KI#185 follow-on — the amount the FIRST attempt declared, carried on the
+    // same queued entry. This used to be a hardcoded 0 with the comment "the
+    // sweep carries no fee_breakdown"; once `canonical_receipt` started being
+    // shipped, it carried the receipt's REAL fee slots, and Nabla's
+    // `validate_fee_breakdown(amount, breakdown)` refused a 500-atom fee against
+    // a zero amount — surfacing as the generic "invalid k=3 receipt: signature
+    // verification failed" (KI#122). The two must come from the same register.
+    tx_amount: u64,
+    // ForkSettlement wave 2a — the leg stored with the queued entry
+    // (`PendingRegistration::preimage`).
+    preimage: &axiom_core_logic::nabla_wire::LegPreimage,
+    // KI#232 — the anchor stored with the queued entry (`PendingRegistration::declared`).
+    declared: axiom_sdk_core::wallet::DeclaredAnchor,
 ) -> RegistrationStatus {
     register_with_nabla_inner(
         wallet, nabla, nabla_addresses, txid, old_state, new_state, witness_sigs,
-        0, None, is_genesis_claim, false, false, None, Some(txid),
+        tx_amount, canonical_receipt, preimage,
+        is_genesis_claim, false, false, Some(txid),
         None, // v1: supplemental re-registers don't re-carry burn targets (noted in §1.5.1a)
+        Some(declared),
     )
 }
 
-/// Register with Nabla, attaching a `PartialBridgeReceipt` (KI #5
-/// advance-on-proof). Used by the heal-forward path when the wallet is
-/// recovering from a sub-quorum (k=2) partial commit: Nabla's SMT is
-/// pinned at the pre-partial state `X` while this register's `old_state`
-/// is the partial state `P`. The bridge proves the `X → P` link so Nabla
-/// can advance its SMT before applying this register.
+/// Register a heal / HAL re-anchor / recall-commit transition with Nabla.
+/// (Was `register_with_nabla_bridged`, which also carried the KI#5
+/// `PartialBridgeReceipt`; the bridge was RETIRED and DELETED 2026-10-02 —
+/// a held head behind `old_state` is taken by Nabla's KI#68 adopt.)
 ///
 /// `is_hal_reanchor` (YPX-020): set on a dead-overlap re-anchor so Nabla stamps
 /// the wallet's `hibernation_until` and refuses its subsequent self-redeem until
 /// the convergence window elapses. The heal/re-anchor path is the only caller.
-pub fn register_with_nabla_bridged<S: Storage, P: Platform, N: NablaTransport>(
+pub fn register_with_nabla_heal<S: Storage, P: Platform, N: NablaTransport>(
     wallet: &mut Wallet<S, P>,
     nabla: &N,
     nabla_addresses: &[String],
@@ -247,14 +334,14 @@ pub fn register_with_nabla_bridged<S: Storage, P: Platform, N: NablaTransport>(
     new_state: &[u8],
     witness_sigs: &[ciborium::Value],
     tx_amount: u64,
-    canonical_receipt: Option<&axiom_core_logic::types::Receipt>,
+    canonical_receipt: &axiom_core_logic::types::Receipt,
+    preimage: &axiom_core_logic::nabla_wire::LegPreimage,
     is_hal_reanchor: bool,
     is_recall: bool,
-    partial_bridge: Option<axiom_core_logic::nabla_wire::PartialBridgeReceipt>,
 ) -> RegistrationStatus {
     register_with_nabla_inner(
         wallet, nabla, nabla_addresses, txid, old_state, new_state, witness_sigs,
-        tx_amount, canonical_receipt, false, is_hal_reanchor, is_recall, partial_bridge, None, None,
+        tx_amount, canonical_receipt, preimage, false, is_hal_reanchor, is_recall, None, None, None,
     )
 }
 
@@ -268,132 +355,277 @@ pub fn register_with_nabla_genesis<S: Storage, P: Platform, N: NablaTransport>(
     new_state: &[u8],
     witness_sigs: &[ciborium::Value],
     tx_amount: u64,
-    canonical_receipt: Option<&axiom_core_logic::types::Receipt>,
+    canonical_receipt: &axiom_core_logic::types::Receipt,
+    preimage: &axiom_core_logic::nabla_wire::LegPreimage,
 ) -> RegistrationStatus {
-    register_with_nabla_inner(wallet, nabla, nabla_addresses, txid, old_state, new_state, witness_sigs, tx_amount, canonical_receipt, true, false, false, None, None, None)
+    register_with_nabla_inner(wallet, nabla, nabla_addresses, txid, old_state, new_state, witness_sigs, tx_amount, canonical_receipt, preimage, true, false, false, None, None, None)
 }
 
-/// YPX-001 §1.5.1a — resolve INHERITED scars: for every link whose
-/// `inherited_scar_txids` still lack resolutions, query Nabla for the
-/// SOURCE txid's attestation (existence = the origin re-registered/healed;
-/// status "BURNED" = the origin burned) and splice verified attestations
-/// into `inherited_scar_resolutions`. Pull-based (§1.5.1a v1): runs on
-/// send pre-flight next to the pending-registration sweep. The splice
-/// re-runs the wallet's full chain verification via `set_fact_chain` —
-/// Core's `verify_fact_link` hard-checks each resolution (Ed25519 + NBC
-/// anchor + set membership), so a bad attestation can never persist.
-/// Returns the number of resolutions applied.
+/// What the inherited-scar sweep did and what it found (ForkSettlement §4 R3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepOutcome {
+    /// Settled resolutions spliced into the chain (and persisted).
+    pub applied: usize,
+    /// The send pre-flight verdict: `Settling` = ≥ 1 origin registered but not
+    /// yet settled by the nodes asked (R21: settled needs ≥ 2 answers, all agree).
+    pub decision: axiom_sdk_core::inherited_sweep::SweepDecision,
+}
+
+/// YPX-001 §1.5.1a/§1.5.1b — resolve INHERITED scars (pull-based, send
+/// pre-flight): for every (link, origin) Core still counts open
+/// (`FactLink::inherited_unresolved_txids`), ask 3 Nabla nodes for the origin's
+/// attestation, classify EVERY answer and select (R21 §9k: SETTLED only when
+/// ≥ 2 answered and ALL agree, else the one settling soonest —
+/// `axiom_sdk_core::inherited_sweep::select`), splice
+/// the settled ones (Core pre-verified: `fact::txid_attestation_signature_valid`
+/// + `origin_settled_link`), and report whether any origin is still SETTLING.
+/// ~~Returns the number applied; "resolves when the origin is re-registered or
+/// BURNED"~~ — superseded 2026-09-28 (KI#221, ForkSettlement §3.1 / wave 5).
+/// The decision is the CALLER's to act on (`send_imperative` refuses a fresh
+/// send with `ScarSettling`); the sweep itself never refuses anything.
 pub fn resolve_inherited_scars<S: Storage, P: Platform, N: NablaTransport>(
     wallet: &mut Wallet<S, P>,
     nabla: &N,
     nabla_addresses: &[String],
-) -> usize {
-    use ciborium::Value;
-    let fc_bytes = match wallet.fact_chain() {
-        Some(b) => b.to_vec(),
-        None => return 0,
-    };
-    // Collect (link_txid, source_txid) pairs still unresolved.
-    let chain: axiom_core_logic::types::FactChain =
-        match ciborium::from_reader(fc_bytes.as_slice()) {
-            Ok(c) => c,
-            Err(_) => return 0,
-        };
-    let mut wanted: Vec<([u8; 32], [u8; 32])> = Vec::new();
-    for link in &chain.links {
-        for t in &link.inherited_scar_txids {
-            if !link.inherited_scar_resolutions.iter().any(|r| &r.txid == t) {
-                wanted.push((link.tx_id, *t));
+) -> SweepOutcome {
+    let _ = nabla_addresses; // the picker is the source of truth
+    resolve_inherited_scars_via(
+        wallet, nabla, &crate::runtime::runtime().nabla_picker,
+        axiom_sdk_core::inherited_sweep::attestation_preverify,
+        false, // not a burn: this entry reports the verdict of an ordinary send
+    )
+}
+
+/// [`resolve_inherited_scars`] over an explicit picker and pre-verifier — the
+/// unit-test seam (plan A8: an SDK test cannot mint an NBC-anchored
+/// attestation). Production passes Core's verifier; nothing else.
+pub(crate) fn resolve_inherited_scars_via<S: Storage, P: Platform, N: NablaTransport>(
+    wallet: &mut Wallet<S, P>,
+    nabla: &N,
+    picker: &crate::nabla_picker::NablaPicker,
+    verified: fn(&axiom_core_logic::types::NablaTxidAttestation) -> bool,
+    // §9m — the send is a BURN (receiver `BURN_ADDRESS`): the exit never waits.
+    is_burn: bool,
+) -> SweepOutcome {
+    use axiom_sdk_core::inherited_sweep as sweep;
+    let proceed = SweepOutcome { applied: 0, decision: sweep::SweepDecision::Proceed };
+    let wanted = match wallet.fact_chain() {
+        Some(b) => match sweep::wanted_origins_from_cbor(b) {
+            Ok(w) => w,
+            Err(e) => {
+                // A chain that does not decode cannot be swept; the send's own
+                // CL1 decode surfaces it loudly — do not mask it here.
+                eprintln!("[inherited-scars] {} — sweep skipped", e.message);
+                return proceed;
             }
-        }
-    }
+        },
+        None => return proceed,
+    };
     if wanted.is_empty() {
-        return 0;
+        return proceed;
     }
 
+    // §9m — the wallet's OWN signal that separates a known HELD origin from an
+    // honest WAIT (an unvouched origin the wallet does not know is held WAITS).
+    // Since §9p (2026-09-30) a node's SIGNED `origin_status = Held` is the
+    // second — `classify_verified` → `OriginAnswer::Held`, never waited on —
+    // which covers the TRANSITIVE origins this list never names.
+    let held: Option<Vec<[u8; 32]>> = wallet.provenance_held().map(|h| h.to_vec());
     let mut applied = 0usize;
-    for (link_txid, source_txid) in wanted {
-        let att_json = match crate::redeem::query_nabla_txid(
-            nabla, nabla_addresses, &hex::encode(source_txid),
-        ) {
-            Some(j) => j,
-            None => continue, // origin still unresolved / node unreachable — retry later
-        };
-        // The response nests the attestation fields; typed-decode the
-        // attestation the same way the redeem path does.
-        let att: axiom_core_logic::types::NablaTxidAttestation =
-            match serde_json::from_value(att_json.clone())
-                .or_else(|_| att_json.get("attestation")
-                    .cloned()
-                    .ok_or(())
-                    .and_then(|a| serde_json::from_value(a).map_err(|_| ())))
-            {
-                Ok(a) => a,
-                Err(_) => continue,
-            };
-        if att.txid != source_txid {
-            continue;
-        }
-        // Pre-verify EXACTLY what Core will check (splice discipline —
-        // never persist an attachment Core would reject).
-        {
-            let mut h = blake3::Hasher::new();
-            h.update(b"AXIOM_TXID_ATTEST");
-            h.update(&att.txid);
-            h.update(att.status.as_bytes());
-            h.update(&att.nabla_tick.to_le_bytes());
-            let payload = h.finalize();
-            let pk_ok = axiom_core_logic::verify::verify_ed25519(
-                &att.nabla_node_pk, payload.as_bytes(), &att.nabla_signature,
-            ).is_ok();
-            let nbc_ok = !att.nbc_issuer_pk.is_empty()
-                && axiom_core_logic::validation::verify_nbc_for_txid_attestation(&att)
-                    .unwrap_or(false);
-            if !pk_ok || !nbc_ok {
+    let mut per_origin: Vec<sweep::OriginAnswer> = Vec::with_capacity(wanted.len());
+    for source in sweep::distinct_sources(&wanted) {
+        // ONE fan-out per origin; every answer decoded once (§13, no fallback).
+        let (addrs, answers): (Vec<String>, Vec<axiom_core_logic::types::NablaTxidAttestation>) =
+            crate::redeem::query_nabla_txid_all_addressed_via(picker, nabla, &hex::encode(source))
+                .into_iter()
+                .filter_map(|(addr, r)| crate::redeem::attestation_of(&r).map(|a| (addr, a)))
+                .unzip();
+        let mut avoided: Vec<usize> = Vec::new(); // one mark per node per origin
+        for w in wanted.iter().filter(|w| w.source_txid == source) {
+            let sel = sweep::select_with_avoid(answers.iter().map(|a| {
+                if verified(a) { sweep::classify_verified(a, &source, w.is_dev_class) }
+                else { sweep::OriginAnswer::Unvouched }
+            }));
+            // F-4 (a) — a lone Held contradicted by a vouch: re-ask OTHER nodes
+            // next round (the picker deprioritises it; convenience, RULE 5).
+            for &i in sel.avoid.iter().filter(|i| !avoided.contains(i)).collect::<Vec<_>>() {
+                avoided.push(i);
                 eprintln!(
-                    "[inherited-scars] attestation for source {} failed pre-verify (sig_ok={} nbc_ok={}) — skipped",
-                    hex::encode(&source_txid[..8]), pk_ok, nbc_ok,
+                    "[inherited-scars] source {} — node {} alone signed HELD against a vouch (F-4): \
+                     set aside, avoided next round",
+                    hex::encode(&source[..8]), addrs[i],
                 );
-                continue;
+                picker.mark_disagreeing(&addrs[i]);
             }
-        }
-        if apply_inherited_resolution_to_link(wallet, &link_txid, &att) {
-            applied += 1;
-            eprintln!(
-                "[inherited-scars] source {} resolved (status={}) on link {}",
-                hex::encode(&source_txid[..8]), att.status, hex::encode(&link_txid[..8]),
-            );
+            let best = sweep::wait_unless_held(sel.answer, w, held.as_deref(),
+                sweep::latest_verified_nabla_tick(&answers, verified));
+            let answer = match best {
+                sweep::OriginAnswer::Settled(att) => {
+                    let spliced = wallet.fact_chain()
+                        .ok_or_else(|| "chain vanished".to_string())
+                        .and_then(|b| sweep::splice_inherited_resolution(b, &w.link_txid, &source, &att)
+                            .map_err(|e| e.message))
+                        .and_then(|out| wallet.set_fact_chain(Some(out)).map_err(|e| e.message));
+                    match spliced {
+                        Ok(()) => {
+                            applied += 1;
+                            eprintln!(
+                                "[inherited-scars] source {} origin SETTLED on link {}",
+                                hex::encode(&source[..8]), hex::encode(&w.link_txid[..8]),
+                            );
+                            sweep::OriginAnswer::Settled(att)
+                        }
+                        Err(m) => {
+                            // Left scarred: the consent gate is the protocol's answer.
+                            eprintln!("[inherited-scars] splice refused ({m}) — link {} left scarred",
+                                hex::encode(&w.link_txid[..8]));
+                            sweep::OriginAnswer::Unvouched
+                        }
+                    }
+                }
+                other => other,
+            };
+            if matches!(answer, sweep::OriginAnswer::Held) {
+                eprintln!(
+                    "[inherited-scars] source {} signed HELD (§9p; corroborated or uncontradicted, F-4) \
+                     past the first settle window — a real scar: no wait (consent gate; `diagnose()` offers the burn)",
+                    hex::encode(&source[..8]),
+                );
+            }
+            if let sweep::OriginAnswer::Settling { remaining_secs, .. } = &answer {
+                eprintln!(
+                    "[inherited-scars] source {} not yet settled (settling or not yet vouched), retry in ~{} s \
+                     (best of {} node answer(s))",
+                    hex::encode(&source[..8]), remaining_secs, answers.len(),
+                );
+            }
+            per_origin.push(answer);
         }
     }
     if applied > 0 {
         let _ = wallet.save();
     }
+    SweepOutcome { applied, decision: sweep::decide(&per_origin, is_burn) }
+}
+
+/// KI#59 — submit a k-witnessed FACT link to a Nabla node for an OUT-OF-ORDER
+/// scar-resolution confirmation. Mirrors `register_recall`: WireMessage over TCP,
+/// parse `OooConfirmResponse`, typed-decode the attestation. The wallet submits
+/// the whole link; Nabla verifies its k-witness quorum and signs (txid, new_state);
+/// the wallet then VERIFIES what Nabla signed (KI#54 signer/verifier split).
+pub fn register_ooo_confirm<N: NablaTransport>(
+    nabla: &N,
+    link: &axiom_core_logic::types::FactLink,
+) -> Result<axiom_core_logic::types::OutOfOrderConfirmation, axiom_sdk_core::errors::SdkError> {
+    let results = crate::nabla_picker::fan_out_nabla(
+        &crate::runtime::runtime().nabla_picker,
+        nabla,
+        3,
+        |nabla, tcp_addr| {
+            let req = axiom_core_logic::nabla_wire::WireMessage::OooConfirmRequest(
+                axiom_core_logic::wire_client::OooConfirmRequest { link: link.clone() },
+            );
+            let resp_body = nabla_wire_request(nabla, tcp_addr, &req, "OooConfirmResponse")?;
+            let resp_map = resp_body.as_map().ok_or_else(|| axiom_sdk_core::errors::SdkError::fatal(
+                axiom_sdk_core::errors::ErrorCode::InternalError,
+                "Ooo confirm response is not a CBOR map".to_string(),
+            ))?;
+            let lookup = |key: &str| -> Option<&ciborium::Value> {
+                resp_map.iter().find(|(k, _)| k.as_text() == Some(key)).map(|(_, v)| v)
+            };
+            let status = lookup("status").and_then(|v| v.as_text()).unwrap_or("");
+            if status != "OK" {
+                // UNDERWITNESSED / ERROR — fatal for this attempt; carry the sentence.
+                let server_msg = lookup("error").and_then(|v| v.as_text()).unwrap_or("");
+                return Err(axiom_sdk_core::errors::SdkError::fatal(
+                    axiom_sdk_core::errors::ErrorCode::InternalError,
+                    format!("ooo confirm refused ({status}): {server_msg}"),
+                ));
+            }
+            let att_val = lookup("attestation").ok_or_else(|| axiom_sdk_core::errors::SdkError::fatal(
+                axiom_sdk_core::errors::ErrorCode::InternalError,
+                "Ooo confirm OK but attestation field missing".to_string(),
+            ))?;
+            let mut buf = Vec::new();
+            ciborium::into_writer(att_val, &mut buf).map_err(|e| axiom_sdk_core::errors::SdkError::fatal(
+                axiom_sdk_core::errors::ErrorCode::InternalError,
+                format!("ooo attestation re-encode: {e}"),
+            ))?;
+            ciborium::from_reader::<axiom_core_logic::types::OutOfOrderConfirmation, _>(buf.as_slice())
+                .map_err(|e| axiom_sdk_core::errors::SdkError::fatal(
+                    axiom_sdk_core::errors::ErrorCode::InternalError,
+                    format!("ooo attestation deserialize: {e}"),
+                ))
+        },
+    );
+    let mut first_err = None;
+    for r in results {
+        match r { Ok(a) => return Ok(a), Err(e) => { first_err.get_or_insert(e); } }
+    }
+    Err(first_err.unwrap_or_else(|| axiom_sdk_core::errors::SdkError::retryable(
+        axiom_sdk_core::errors::ErrorCode::NetworkTimeout,
+        "register_ooo_confirm: no Nabla node responded".to_string(),
+    )))
+}
+
+/// KI#59 — clear the wallet's OWN scars OUT OF ORDER. ⚠ Wallet-INITIATED: the
+/// client (UI / harness) calls this; the SDK NEVER auto-triggers it (RULE 5,
+/// [[feedback_sdk_convenience_protocol_security]]). For each own-scarred link
+/// (scarred, no confirmation/burn/recall/ooo attachment, and NOT held by inherited
+/// taint — that needs the inherited path), submit the link to Nabla, pre-verify
+/// EXACTLY what Core's `link_is_resolved` checks (splice discipline — never persist
+/// an attachment Core would reject), and splice. Returns the number resolved.
+pub fn resolve_own_scars_out_of_order<S: Storage, P: Platform, N: NablaTransport>(
+    wallet: &mut Wallet<S, P>,
+    nabla: &N,
+) -> usize {
+    let fc_bytes = match wallet.fact_chain() { Some(b) => b.to_vec(), None => return 0 };
+    let chain: axiom_core_logic::types::FactChain =
+        match ciborium::from_reader(fc_bytes.as_slice()) { Ok(c) => c, Err(_) => return 0 };
+    let wanted: Vec<axiom_core_logic::types::FactLink> = chain.links.iter().filter(|l| {
+        axiom_core_logic::fact::link_is_scarred(l)
+            && l.nabla_confirmation.is_none()
+            && l.burn_proof.is_none()
+            && l.recall_proof.is_none()
+            && l.out_of_order_confirmation.is_none()
+            && l.inherited_unresolved() == 0
+    }).cloned().collect();
+    if wanted.is_empty() { return 0; }
+    let mut applied = 0usize;
+    for link in wanted {
+        let att = match register_ooo_confirm(nabla, &link) { Ok(a) => a, Err(_) => continue };
+        // Pre-verify EXACTLY what Core checks: the state binding (txid+new_state)
+        // and the Nabla Ed25519 + NBC anchor. Never splice what Core would reject.
+        if att.txid != link.tx_id || att.new_state_id != link.new_state_id { continue; }
+        if axiom_core_logic::validation::verify_ooo_confirmation(&att).is_err() { continue; }
+        if apply_ooo_confirmation_to_link(wallet, &link.tx_id, &att) {
+            applied += 1;
+            eprintln!("[ooo-scars] resolved own scar on link {}", hex::encode(&link.tx_id[..8]));
+        }
+    }
+    if applied > 0 { let _ = wallet.save(); }
     applied
 }
 
-/// Splice a pre-verified resolution attestation into the matching link's
-/// `inherited_scar_resolutions`. Chain-bytes edit + `set_fact_chain`
-/// (whose structural gate re-runs Core verification — final authority).
-fn apply_inherited_resolution_to_link<S: Storage, P: Platform>(
+/// Splice a pre-verified `OutOfOrderConfirmation` onto the matching link's
+/// `out_of_order_confirmation` field. Chain-bytes edit + `set_fact_chain` (whose
+/// gate is Core's STRUCTURAL continuity check only — the signature authority is
+/// `verify_fact_link_internal` at CL1/CL2/CL3). Same shape as
+/// `axiom_sdk_core::inherited_sweep::splice_inherited_resolution` (the former
+/// `apply_inherited_resolution_to_link`, moved to sdk-core in ForkSettlement wave 5).
+fn apply_ooo_confirmation_to_link<S: Storage, P: Platform>(
     wallet: &mut Wallet<S, P>,
     link_txid: &[u8; 32],
-    att: &axiom_core_logic::types::NablaTxidAttestation,
+    att: &axiom_core_logic::types::OutOfOrderConfirmation,
 ) -> bool {
     use ciborium::Value;
-    let fc_bytes = match wallet.fact_chain() {
-        Some(b) => b.to_vec(),
-        None => return false,
-    };
+    let fc_bytes = match wallet.fact_chain() { Some(b) => b.to_vec(), None => return false };
     let Ok(Value::Map(mut pairs)) = ciborium::from_reader::<Value, _>(fc_bytes.as_slice()) else {
         return false;
     };
     let mut att_val_buf = Vec::new();
-    if ciborium::into_writer(att, &mut att_val_buf).is_err() {
-        return false;
-    }
-    let Ok(att_val) = ciborium::from_reader::<Value, _>(att_val_buf.as_slice()) else {
-        return false;
-    };
+    if ciborium::into_writer(att, &mut att_val_buf).is_err() { return false; }
+    let Ok(att_val) = ciborium::from_reader::<Value, _>(att_val_buf.as_slice()) else { return false };
     let mut updated = false;
     for (k, v) in pairs.iter_mut() {
         if k.as_text() != Some("links") { continue; }
@@ -403,12 +635,10 @@ fn apply_inherited_resolution_to_link<S: Storage, P: Platform>(
             let tid = lp.iter().find(|(lk, _)| lk.as_text() == Some("tx_id"))
                 .map(|(_, lv)| conf_value_to_bytes(lv));
             if tid.as_deref() != Some(link_txid.as_slice()) { continue; }
-            match lp.iter_mut().find(|(lk, _)| lk.as_text() == Some("inherited_scar_resolutions")) {
-                Some((_, Value::Array(arr))) => arr.push(att_val.clone()),
-                Some((_, slot)) => { *slot = Value::Array(vec![att_val.clone()]); }
+            match lp.iter_mut().find(|(lk, _)| lk.as_text() == Some("out_of_order_confirmation")) {
+                Some((_, slot)) => { *slot = att_val.clone(); }
                 None => lp.push((
-                    Value::Text("inherited_scar_resolutions".into()),
-                    Value::Array(vec![att_val.clone()]),
+                    Value::Text("out_of_order_confirmation".into()), att_val.clone(),
                 )),
             }
             updated = true;
@@ -417,13 +647,11 @@ fn apply_inherited_resolution_to_link<S: Storage, P: Platform>(
     }
     if !updated { return false; }
     let mut out = Vec::new();
-    if ciborium::into_writer(&Value::Map(pairs), &mut out).is_err() {
-        return false;
-    }
+    if ciborium::into_writer(&Value::Map(pairs), &mut out).is_err() { return false; }
     match wallet.set_fact_chain(Some(out)) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("[inherited-scars] set_fact_chain refused resolution splice: {} — left scarred", e);
+            eprintln!("[ooo-scars] set_fact_chain refused splice: {} — left scarred", e);
             false
         }
     }
@@ -432,13 +660,147 @@ fn apply_inherited_resolution_to_link<S: Storage, P: Platform>(
 /// The wallet's sticky Nabla TCP address (YPX-002 §3.2), recorded by the
 /// previous successful register. None if never registered / unparseable.
 fn sticky_nabla_addr<S: Storage, P: Platform>(wallet: &Wallet<S, P>) -> Option<String> {
-    let bytes = wallet.nabla_hint()?;
-    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let addr = v.get("address")?.as_str()?;
-    if addr.is_empty() { None } else { Some(addr.to_string()) }
+    // KI#242 (2026-10-02): CBOR of the Core `NablaHint` — the same bytes
+    // `send.rs::build_witness_payload_cbor_v3` decodes for the payload. It WAS
+    // JSON read through a `serde_json::Value` walk.
+    let hint: axiom_core_logic::types::NablaHint = ciborium::from_reader(wallet.nabla_hint()?).ok()?;
+    if hint.address.is_empty() { None } else { Some(hint.address) }
+}
+
+/// Decode a CBOR-encoded `NablaAddress` into the picker's `host:port`
+/// string form. `NablaAddress` is a serde externally-tagged enum, so it
+/// arrives as `{"V4": {"ip": [a,b,c,d], "port": p}}` (or `V6` with a
+/// 16-byte `ip`). Best-effort — returns `None` on any shape mismatch;
+/// the caller treats a failed decode as "nothing to learn," never an
+/// error (the ingest is enrichment, not protocol).
+fn nabla_address_to_host_port(v: &ciborium::Value) -> Option<String> {
+    let (tag_v, body) = v.as_map()?.first()?;
+    let tag = tag_v.as_text()?;
+    let body_map = body.as_map()?;
+    let field = |name: &str| {
+        body_map
+            .iter()
+            .find(|(k, _)| k.as_text() == Some(name))
+            .map(|(_, vv)| vv)
+    };
+    let port: u16 = field("port")?.as_integer()?.try_into().ok()?;
+    let octets: Vec<u8> = field("ip")?
+        .as_array()?
+        .iter()
+        .filter_map(|b| b.as_integer().and_then(|i| u8::try_from(i).ok()))
+        .collect();
+    match tag {
+        "V4" if octets.len() == 4 => {
+            Some(format!("{}.{}.{}.{}:{}", octets[0], octets[1], octets[2], octets[3], port))
+        }
+        "V6" if octets.len() == 16 => {
+            let segs: Vec<String> = octets
+                .chunks_exact(2)
+                .map(|c| format!("{:x}", u16::from_be_bytes([c[0], c[1]])))
+                .collect();
+            Some(format!("[{}]:{}", segs.join(":"), port))
+        }
+        _ => None,
+    }
+}
+
+/// KI#121 — extend a register walk's candidate queue after a `reader_redirect`.
+///
+/// `queue[..next_idx]` has been asked already; `queue[next_idx..]` is still to
+/// come. Every address of `fresh` (a NEW `pick_n` taken AFTER the redirect's
+/// `known_peers` were ingested) that is not already waiting in the untried
+/// remainder is appended — addresses the picker did not know before the
+/// redirect come FIRST, then the already-asked ones for a second pass, since a
+/// reshuffle is transient and the node that redirected a moment ago may be the
+/// writer now. Returns how many were appended. Pure so the rule is drivable by
+/// a test (RULE 6 §3a); the caller enforces "once per walk".
+fn extend_walk_after_redirect(queue: &mut Vec<String>, next_idx: usize, fresh: Vec<String>) -> usize {
+    let next_idx = next_idx.min(queue.len());
+    let (asked, waiting) = queue.split_at(next_idx);
+    let asked: Vec<String> = asked.to_vec();
+    let waiting: Vec<String> = waiting.to_vec();
+    let mut appended: Vec<String> = Vec::new();
+    let mut push = |a: &String| {
+        if !waiting.contains(a) && !appended.contains(a) {
+            appended.push(a.clone());
+        }
+    };
+    // New-to-the-walk addresses first …
+    for a in fresh.iter().filter(|a| !asked.contains(a)) {
+        push(a);
+    }
+    // … then a second pass over the ones that were asked before the redirect.
+    for a in fresh.iter().filter(|a| asked.contains(a)) {
+        push(a);
+    }
+    let n = appended.len();
+    queue.extend(appended);
+    n
+}
+
+/// Ingest the `known_peers` field of a Nabla register response (RegisterAck
+/// OR RegisterRejected) into the picker's known set. The Nabla node
+/// populates `known_peers` from its gossip-learned `known_nodes` (up to 20)
+/// precisely so a client discovers Nabla addresses it was never seeded with
+/// — including a node that MOVED to a new address. The emitter has existed
+/// since the RegistrationAck design ("hand back known_peers so the client
+/// immediately retries against another node") but had NO reader in the SDK
+/// until 2026-08-12; this closes that ghost (RULE 3). Nabla is where mesh
+/// addresses are learned (for gossip); this hands that knowledge to the
+/// client. Best-effort — every decode failure is skipped silently.
+///
+/// `response` is the outer CBOR value; `WireMessage` is an externally-tagged
+/// enum, so the variant body (and thus `known_peers`) sits inside the first
+/// entry's value.
+fn ingest_known_peers(picker: &crate::nabla_picker::NablaPicker, response: &ciborium::Value) {
+    let Some((_, body)) = response.as_map().and_then(|m| m.first()) else { return };
+    let Some(body_map) = body.as_map() else { return };
+    let Some((_, peers_v)) = body_map
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("known_peers"))
+    else {
+        return;
+    };
+    let Some(peers) = peers_v.as_array() else { return };
+    for p in peers {
+        let Some(pm) = p.as_map() else { continue };
+        let Some((_, addr_v)) = pm.iter().find(|(k, _)| k.as_text() == Some("address")) else {
+            continue;
+        };
+        if let Some(host_port) = nabla_address_to_host_port(addr_v) {
+            picker.add_hint(&host_port);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
+/// KI#232 — the anchored state a register declares: the one stored with a
+/// queued entry (a LATE retry — that transition's produced state) wins over the
+/// wallet's current one (right only for an on-time register of the tip).
+fn declared_for_register(
+    stored: Option<axiom_sdk_core::wallet::DeclaredAnchor>,
+    current: axiom_sdk_core::wallet::DeclaredAnchor,
+) -> axiom_sdk_core::wallet::DeclaredAnchor {
+    stored.unwrap_or(current)
+}
+
+/// ADVERSARY SIMULATION (test-only, feature `adversary-sim`, default OFF — see Cargo.toml):
+/// env `AXIOM_ADVERSARY_REGISTER_DOOR=host:port` PINS every register and fact-confirm of this
+/// process to that ONE Nabla node — no picker, no sticky node, no KI#121 re-pick. An
+/// attacker's rewritten SDK chooses its door; the honest SDK never does (the picker is the
+/// source of truth, gate_wallets RULE 0 note 3). Used ONLY by `double_spend_fork_test.py
+/// --lost-flood / --honest-reorder` to place each redeem leg at a chosen door (two legs of one
+/// cloned wallet otherwise share its sticky door and meet there — the in-process test A
+/// shape, not the lost-flood shape record-AE exists for). A pinned door that refuses or
+/// redirects leaves the registration Pending — the gate reads WHICH node holds each leg and
+/// reports a wrong door as UNVERIFIED, never as a pass. `None` on every other build.
+#[cfg(feature = "adversary-sim")]
+fn adversary_pinned_door() -> Option<String> {
+    let door = std::env::var("AXIOM_ADVERSARY_REGISTER_DOOR").ok()?;
+    let door = door.trim().to_string();
+    (!door.is_empty()).then_some(door)
+}
+
 fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
     wallet: &mut Wallet<S, P>,
     nabla: &N,
@@ -448,11 +810,11 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
     new_state: &[u8],
     witness_sigs: &[ciborium::Value],
     tx_amount: u64,
-    canonical_receipt: Option<&axiom_core_logic::types::Receipt>,
+    canonical_receipt: &axiom_core_logic::types::Receipt,
+    preimage: &axiom_core_logic::nabla_wire::LegPreimage,
     is_genesis_claim: bool,
     is_hal_reanchor: bool,
     is_recall: bool,
-    partial_bridge: Option<axiom_core_logic::nabla_wire::PartialBridgeReceipt>,
     // Supplemental sweep (YPX-018): attach the fetched conf to the link
     // matching THIS txid (binding-verified splice) instead of the chain
     // tip. None = normal register (tip IS the registered link).
@@ -461,6 +823,10 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
     // Nabla records the target resolved-by-burn (downstream inherited-scar
     // resolution). None everywhere else.
     burn_target_tx_id: Option<[u8; 32]>,
+    // KI#232: Some(the anchor stored with a queued entry) on a LATE retry — the
+    // state THIS transition produced, not the wallet's current one. None = an
+    // on-time register (the wallet IS at the produced state).
+    declared: Option<axiom_sdk_core::wallet::DeclaredAnchor>,
 ) -> RegistrationStatus {
     // ── Soak chaos hook (off in production) ──
     //
@@ -477,6 +843,31 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
     // release build; see sdk/client Cargo.toml). The rate uses the same
     // 1-in-N convention as `--double-redeem-rate` / `--partial-rate` in
     // soak_test_v2.py.
+    //
+    // KI#184 (2026-09-16): the roll stays deterministic per `(old, new)` — WHICH
+    // transition is hit must be stable — but it fires on the FIRST attempt only.
+    // A supplemental retry, or a transition that already has a pending entry, is
+    // let through, so the sweep this flag exists to exercise can actually drain.
+    // Failing every retry made a transition permanently unregisterable, which
+    // wedged wallets whose scar was unaffordable to burn (soak_r15, wallet 004).
+    // KI#204 gate hook (test-only, `chaos` feature): fail EVERY register — first
+    // attempt and retries alike — of the ONE transaction whose txid hex starts
+    // with `AXIOM_CHAOS_NABLA_REGISTER_FAIL_TXID`, and nothing else. The rate hook
+    // below cannot hold one link unregistered while a LATER link registers, and
+    // that ordering is exactly the precondition of a Nabla register-door ADOPT
+    // over an ancestor (tests/ki204_adopt_ancestor_gate.py).
+    #[cfg(feature = "chaos")]
+    if let Ok(prefix) = std::env::var("AXIOM_CHAOS_NABLA_REGISTER_FAIL_TXID") {
+        let prefix = prefix.trim().to_ascii_lowercase();
+        if !prefix.is_empty() && hex::encode(txid).starts_with(&prefix) {
+            eprintln!(
+                "[CHAOS] register_with_nabla force-failed for txid {}… (targeted hook, KI#204 gate)",
+                &hex::encode(txid)[..prefix.len().min(16)],
+            );
+            return RegistrationStatus::Pending(PendingReason::NetworkTimeout);
+        }
+    }
+
     #[cfg(feature = "chaos")]
     if let Ok(rate_str) = std::env::var("AXIOM_CHAOS_NABLA_REGISTER_FAIL_RATE") {
         if let Ok(rate) = rate_str.parse::<u32>() {
@@ -496,11 +887,14 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
                     h.finalize().as_bytes()[2],
                     h.finalize().as_bytes()[3],
                 ]);
-                if roll.is_multiple_of(rate) {
+                let is_retry = supplemental_attach_txid.is_some()
+                    || wallet.pending_registrations().iter()
+                        .any(|e| e.txid.as_slice() == txid);
+                if chaos_should_force_fail(is_retry, roll.is_multiple_of(rate)) {
                     eprintln!(
-                        "[CHAOS] register_with_nabla force-failed (rate=1-in-{}, \
-                         old_state[..8]={}, new_state[..8]={}). Pending entry should be \
-                         created by caller; next sweep will retry (idempotent).",
+                        "[CHAOS] register_with_nabla force-failed ONCE (rate=1-in-{}, \
+                         old_state[..8]={}, new_state[..8]={}). The caller queues a pending \
+                         entry; the sweep's retry is NOT force-failed (KI#184).",
                         rate,
                         hex::encode(&old_state[..old_state.len().min(8)]),
                         hex::encode(&new_state[..new_state.len().min(8)]),
@@ -528,16 +922,40 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
     // (the send-#3 mesh-lag residual, 2026-07-12). Falls through to the
     // picker rotation when the sticky node is dead / redirects / lags.
     if let Some(sticky) = sticky_nabla_addr(wallet) {
-        if let Some(pos) = owned_addrs.iter().position(|a| *a == sticky) {
+        if supplemental_attach_txid.is_some() {
+            // KI#127 (rotate-on-retry, 2026-09-12): a SUPPLEMENTAL walk is a
+            // retry of an entry the sticky node already refused — pinning it
+            // first made the head-of-queue target identical on every retry
+            // (KI#124's jams: node 7309 every time). It goes LAST: the picker's
+            // shuffled order leads, the sticky node still gets its turn.
+            owned_addrs.retain(|a| *a != sticky);
+            owned_addrs.push(sticky);
+        } else if let Some(pos) = owned_addrs.iter().position(|a| *a == sticky) {
             owned_addrs.swap(0, pos);
         } else {
             owned_addrs.insert(0, sticky);
         }
     }
+    #[cfg(feature = "adversary-sim")]
+    let door_pinned = if let Some(door) = adversary_pinned_door() {
+        eprintln!("[ADVERSARY-SIM] register door PINNED to {door} (picker, sticky and re-pick bypassed)");
+        owned_addrs = vec![door];
+        true
+    } else {
+        false
+    };
+    #[cfg(not(feature = "adversary-sim"))]
+    let door_pinned = false;
     if owned_addrs.is_empty() {
         return RegistrationStatus::Skipped;
     }
-    let addrs: Vec<&String> = owned_addrs.iter().collect();
+    // KI#121: the queue is MUTABLE — on the first `reader_redirect` the walk
+    // appends a fresh pick so it sees the post-reshuffle tree (see
+    // `extend_walk_after_redirect`). Once per walk, so a reshuffle storm
+    // cannot make it walk forever.
+    // A pinned door (adversary-sim) never re-picks: a redirect must leave the leg Pending,
+    // not silently register it at another node.
+    let mut repicked_after_redirect = door_pinned;
 
     // ONE txid domain (2026-07-07): the registration key is the PROTOCOL
     // txid the validators signed — supplied by the caller, never derived.
@@ -553,8 +971,8 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
     // `get_fact_confirmation`, which sends the receipt to Nabla via
     // TCP FactConfirmRequest for the FACT-specific signature). The TCP
     // register path no longer uses this — build_register_message
-    // constructs its K3Receipt internally via
-    // K3Receipt::from_witness_values (UMP-typed end-to-end).
+    // constructs its K3Receipt internally via the ONE faithful builder
+    // `axiom_sdk_core::types::k3_receipt_from_canonical` (UMP-typed).
     let receipt = build_k3_receipt(old_state, new_state, witness_sigs);
 
     // Step 3: Register via TCP on first reachable Nabla node.
@@ -574,19 +992,64 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
     ).unwrap_or_default();
     let is_dev_claim = axiom_core_logic::wallet_id::is_dev_wallet(&claimant_wallet_id);
 
-    // Single pass-through builder. K3Receipt::from_witness_values now
-    // extracts each witness's validator_id + slot_amount from the CBOR
+    // Single pass-through builder. The K3Receipt witness extraction
+    // (inside `k3_receipt_from_canonical`) pulls each witness's validator_id + slot_amount from the CBOR
     // map and writes them onto K3WitnessSig — Nabla derives
     // fee_breakdown locally on the register side. The SDK never names
     // a fee field.
+    // KI#46 — sign the client state payload (bucket, new_state, tx_hash)
+    // with the wallet key. This is what un-kills the gossip flood: with a
+    // non-zero client_pk the mesh REQUIRES this sig to verify. A local
+    // sign failure (corrupted wallet key) must NOT fall back to an empty
+    // sig — that silently re-creates the dropped-flood bug; surface it as
+    // a retryable Pending instead (nothing was sent).
+    let client_state_sig = {
+        let payload = compute_client_state_payload(
+            wallet.public_key(), &wallet.address().unwrap_or_default(),
+            new_state, &tx_hash_arr,
+        );
+        match wallet.sign(&payload) {
+            Ok(sig) => sig,
+            Err(e) => {
+                eprintln!(
+                    "[register_with_nabla] KI#46 client state-sig FAILED locally \
+                     ({}) — register NOT sent (an unsigned flood is dropped \
+                     mesh-wide anyway)", e.message,
+                );
+                return RegistrationStatus::Pending(PendingReason::NetworkTimeout);
+            }
+        }
+    };
+
+    // §10.0: take BEFORE the builder call (borrow rules — the builder holds
+    // immutable borrows of the wallet for the duration of the call).
+    let fob_claim = wallet.take_fob_claim_pending();
+    let anchor = declared_for_register(declared, wallet.declared_anchor());
     let reg_msg = build_register_message(
-        wallet.public_key(), old_state, new_state,
-        &tx_hash_arr, witness_sigs, tx_amount, canonical_receipt, is_genesis_claim, is_hal_reanchor,
-        is_recall, partial_bridge, claimant_wallet_id, is_dev_claim,
-        burn_target_tx_id,
+        wallet.public_key(), &wallet.address().unwrap_or_default(), old_state, new_state,
+        &tx_hash_arr, witness_sigs, tx_amount, canonical_receipt, preimage, is_genesis_claim, is_hal_reanchor,
+        is_recall, claimant_wallet_id, is_dev_claim,
+        burn_target_tx_id, client_state_sig,
+        fob_claim,
+        // KI#132: the state this registration is announcing. Same source as the
+        // wallet's own anchor, so an honest wallet always matches its receipt —
+        // for EVERY kind (KI#251): a genesis / stake claim's send leaves the
+        // balance unchanged, exactly as the wallet commits it. ~~"EXCEPT the
+        // balance of a genesis claim (§9m) … the CREDITED balance"~~ — that
+        // branch mirrored Core's send-side credit, which was the defect.
+        anchor.balance, anchor.hibernation_until, anchor.wall_clock_lock,
+        anchor.emission_claimed_epoch, // §4.2a — the sixth anchored field
+        anchor.stake_floor_until, // §6b.13
+        anchor.wallet_format, // §6b.13
     );
 
     let mut ack: Option<HashMap<String, ciborium::Value>> = None;
+    // Fork Settlement W7e — the ack's `provenance`, via the ONE parser.
+    let mut ack_provenance: Option<axiom_sdk_core::types::NablaProvenance> = None;
+    // KI#124: set when a SUPPLEMENTAL walk sees a state-mismatch refusal —
+    // divergence handling is deferred to after the walk so an explicit
+    // conflict verdict (PERMANENT_CONFLICT) from another node can win.
+    let mut saw_supplemental_divergence = false;
     // Capture the address that actually produced the Ack — needed for
     // the nabla_hint we store on the wallet (so future verify_cheque
     // calls can query the Nabla our register really landed at, not a
@@ -604,17 +1067,25 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
     // reset_tick) on the final Pending so the wallet UI can prompt
     // "every Nabla in mesh is saturated this cycle — try after T".
     let mut last_per_nabla_reset_tick: Option<u64> = None;
-    for addr in &addrs {
+    let mut next_idx = 0usize;
+    while next_idx < owned_addrs.len() {
+        let addr = owned_addrs[next_idx].clone();
+        next_idx += 1;
         if hard_failures >= max_hard_failures {
             break;
         }
-        match nabla.send_recv(addr, &reg_msg) {
+        match nabla.send_recv(&addr, &reg_msg) {
             Ok(resp_bytes) => {
                 // Node responded — alive, whether it ACK'd or not.
-                picker.mark_alive(addr);
+                picker.mark_alive(&addr);
                 match ciborium::from_reader::<ciborium::Value, _>(resp_bytes.as_slice()) {
                     Ok(val) => {
                         if let Some(map) = val.as_map() {
+                            // Learn any Nabla peers this node handed back
+                            // (`known_peers`, on ack AND on reject) — the client's
+                            // path to a MOVED node's new address (RULE 3: the
+                            // emitter existed with no reader). Best-effort.
+                            ingest_known_peers(picker, &val);
                             // Happy path: RegisterAck. Detection goes through the
                             // canonical helper so the "what is a successful ack"
                             // definition can't drift from the WASM machines (the
@@ -622,6 +1093,8 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
                             if let Some(pairs) =
                                 axiom_sdk_core::machines::ack_parsers::register_ack_body(&val)
                             {
+                                ack_provenance =
+                                    axiom_sdk_core::machines::ack_parsers::provenance_of_ack_body(pairs);
                                 let mut ack_map = HashMap::new();
                                 for (k, v) in pairs {
                                     if let Some(key) = k.as_text() {
@@ -629,7 +1102,7 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
                                     }
                                 }
                                 ack = Some(ack_map);
-                                winning_addr = Some((*addr).clone());
+                                winning_addr = Some(addr.clone());
                                 break;
                             }
                             // Otherwise: Nabla rejected the register
@@ -663,6 +1136,26 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
                             // their jitter window) trips max_hard_failures
                             // across many subprocesses → mass link-scar storm.
                             if matches!(detail.as_deref(), Some("reader_redirect") | Some("rotation_drain")) {
+                                // KI#121 (2026-08-27 measured, fixed 2026-09-25): a TARDIS
+                                // reshuffle can leave EVERY node in the PRE-reshuffle list
+                                // authority-less at the moment it is asked; the tree
+                                // re-parents within seconds. The old walk iterated the
+                                // list it built before the first redirect to exhaustion and
+                                // scarred the link (337 redirects / 336 walks / 1 scar).
+                                // `ingest_known_peers` above has just taught the picker
+                                // whatever the redirect carried; re-pick ONCE so the walk
+                                // gets a second pass over the post-reshuffle tree, new
+                                // addresses first.
+                                if !repicked_after_redirect {
+                                    repicked_after_redirect = true;
+                                    let fresh = picker.pick_n(picker.alive_snapshot().len().max(3));
+                                    let added = extend_walk_after_redirect(&mut owned_addrs, next_idx, fresh);
+                                    eprintln!(
+                                        "[register_with_nabla] {} redirected — re-picked once (KI#121): \
+                                         {} more candidate(s) queued for a second pass",
+                                        addr, added,
+                                    );
+                                }
                                 continue;
                             }
                             // Phase A pool refusals carry a structured
@@ -690,7 +1183,41 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
                                 // SMT is mesh-wide, and one authoritative reject
                                 // is enough; do not keep rotating to find an Ack
                                 // that cannot exist.
+                                // ── KI#124 (2026-08-28, reviewed and approved carve-out) ──
+                                // On the SUPPLEMENTAL path an explicit
+                                // conflicting-transition verdict is PERMANENT: the
+                                // entry's old_state was consumed by a DIFFERENT tx
+                                // (typically the wallet's own successful retry). This
+                                // is NOT divergence — the wallet's head advanced
+                                // legitimately; only this dead-sibling entry can never
+                                // register. Refused lets the sweep drop the entry
+                                // (head-of-line unblock) and mark the scar
+                                // burn-eligible. needs_resync is NOT set: nothing
+                                // needs re-aligning.
+                                if supplemental_attach_txid.is_some()
+                                    && d.contains("conflicting state transition")
+                                {
+                                    eprintln!(
+                                        "[register_with_nabla] {} PERMANENT-CONFLICT verdict \
+                                         for supplemental {}: {} — dead sibling (state \
+                                         consumed by another tx); burn-eligible",
+                                        addr, hex::encode(&txid[..txid.len().min(4)]), d,
+                                    );
+                                    return RegistrationStatus::Refused(
+                                        format!("PERMANENT_CONFLICT: {}", d));
+                                }
                                 if detail_is_state_divergence(d) {
+                                    // KI#124: for a SUPPLEMENTAL entry a mismatch is the
+                                    // EXPECTED refusal when the entry is a dead sibling —
+                                    // do not conclude divergence from it. Keep walking so
+                                    // a node holding the explicit conflict verdict can
+                                    // answer; apply divergence handling after the walk
+                                    // only if no verdict arrived.
+                                    if supplemental_attach_txid.is_some() {
+                                        saw_supplemental_divergence = true;
+                                        hard_failures += 1;
+                                        continue;
+                                    }
                                     eprintln!(
                                         "[register_with_nabla] {} reports STATE DIVERGENCE \
                                          (Nabla SMT head behind the wallet): {} — marking \
@@ -709,6 +1236,22 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
                                     eprintln!(
                                         "[register_with_nabla] {} reports per-Nabla cycle cap reached; \
                                          trying next Nabla. detail={}",
+                                        addr, d,
+                                    );
+                                    continue;
+                                }
+                                // KI#224 — a witness key of this receipt is not (yet)
+                                // in THAT node's R42 directory (fresh/wiped node, or a
+                                // validator stamped elsewhere before directory AE
+                                // reached it). Per-node and retryable, like the
+                                // per-Nabla cap: try the next Nabla, no hard failure.
+                                // A receipt witnessed by keys NO node admits is refused
+                                // everywhere and ends Pending (re-offered later), never
+                                // committed.
+                                if d.starts_with("E_NABLA_WITNESS_NOT_IN_DIRECTORY") {
+                                    eprintln!(
+                                        "[register_with_nabla] {} has not admitted a witness key of \
+                                         this receipt (KI#224, retryable); trying next Nabla. detail={}",
                                         addr, d,
                                     );
                                     continue;
@@ -760,7 +1303,7 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
                 );
                 // Network-level failure — node is unreachable. Tell the
                 // picker so the next call can skip it.
-                picker.mark_dead(addr);
+                picker.mark_dead(&addr);
                 hard_failures += 1;
             }
         }
@@ -781,10 +1324,22 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
                 );
                 PendingReason::AllPerNablaCapsHit { reset_tick }
             } else {
+                if saw_supplemental_divergence {
+                    // KI#124: no conflict verdict arrived — the mismatch may be a
+                    // genuine mesh-behind divergence after all. Preserve the
+                    // pre-fix conservative behavior for that case.
+                    eprintln!(
+                        "[register_with_nabla] supplemental walk saw state-mismatch and \
+                         NO conflict verdict — marking needs_resync (conservative; \
+                         burning cannot re-align a real divergence).",
+                    );
+                    wallet.set_needs_resync(true);
+                    let _ = wallet.save();
+                }
                 eprintln!(
-                    "[register_with_nabla] No Ack from any of {} nodes — link will be scarred. \
-                     See errors above.",
-                    nabla_addresses.len(),
+                    "[register_with_nabla] No Ack from any of {} walked nodes (re-picked after \
+                     redirect: {}) — link will be scarred. See errors above.",
+                    next_idx, repicked_after_redirect,
                 );
                 PendingReason::NetworkTimeout
             };
@@ -792,12 +1347,21 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
         }
     };
 
+    // Fork Settlement W7e (§9k ruling 3) — the hold is discovered HERE, at the
+    // next Nabla interaction: record the ack's provenance (Held → diagnose()
+    // offers the burn exit; Ok releases). Recorded, never acted on (RULE 5B).
+    wallet.record_nabla_provenance(ack_provenance);
+
     // Step 4: Get FACT confirmation via TCP FactConfirmRequest.
     // The Step-3 register ack signature is a generic registration
     // sig; the FACT-specific signature comes from FactConfirmRequest.
+    // §5.2.3 one-shot, the same mechanism as `take_fob_claim_pending` above:
+    // the tier belongs to THIS claim operation, not to the wallet.
+    let stake_claim_tier = wallet.take_stake_claim_pending().unwrap_or(0);
     let nabla_conf = get_fact_confirmation(
         nabla, nabla_addresses, wallet.public_key(),
         old_state, new_state, receipt, &ack, is_genesis_claim,
+        stake_claim_tier,
         winning_addr.as_deref(),
     );
 
@@ -850,11 +1414,13 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
     // verify_cheque only consumes `hint.address`. We store empty
     // node_name and let address carry the routing.
     if let Some(addr) = &winning_addr {
-        let hint = serde_json::json!({
-            "node_name": "",
-            "address": addr,
-        });
-        wallet.set_nabla_hint(Some(serde_json::to_vec(&hint).unwrap_or_default()));
+        // KI#242: CBOR of the Core type (was JSON); read by `sticky_nabla_addr`
+        // and by `send.rs::build_witness_payload_cbor_v3`.
+        let hint = axiom_core_logic::types::NablaHint { node_name: String::new(), address: addr.clone() };
+        let mut buf = Vec::new();
+        if ciborium::into_writer(&hint, &mut buf).is_ok() {
+            wallet.set_nabla_hint(Some(buf));
+        }
     }
 
     // YPX-021 §8.2 — cache the writer's OODS reading folded into the register
@@ -909,61 +1475,84 @@ fn register_with_nabla_inner<S: Storage, P: Platform, N: NablaTransport>(
 
 /// Query Nabla for a txid's status (Layer 2).
 ///
-/// Returns the attestation JSON, or None if unreachable.
+/// Returns the FIRST OK attestation JSON of a 3-node fan-out, or None if
+/// unreachable. One implementation: `redeem::query_nabla_txid` (this was a
+/// line-for-line clone until ForkSettlement wave 5). ~~"every node's attestation
+/// is equivalent"~~ — FALSE since each node signs its OWN
+/// `sender_registered_at_tick` (wave 2b-i/3): for the ORIGIN question use
+/// `redeem::query_nabla_txid_all` and rank with `inherited_sweep` (R21). This
+/// first-answer form serves status questions (heal's consumed-check, FFI /
+/// Python `query_txid`), where any node's signed status answers.
 ///
-/// TCP CBOR wire (CLAUDE.md §8, Rule 2). Pre-migration this drove
-/// `NablaQueryTxidMachine`, which yields an HTTP `GET /query-txid`
-/// `IoRequest`. Phase 3b gates `/query-txid` → `410 Gone`, so the
-/// native desktop path now does an imperative TCP round-trip:
-/// `WireMessage::QueryTxidRequest` → `QueryTxidResponse`, copying the
-/// proven pattern from `redeem.rs::query_nabla_txid`. The machine is
-/// deliberately retained for the WASM crate (browsers cannot open raw
-/// TCP); this change is native-only.
+/// TCP CBOR wire (CLAUDE.md §8, Rule 2): `WireMessage::QueryTxidRequest`
+/// → `QueryTxidResponse`. The browser's `NablaQueryTxidMachine` sends the same
+/// request as `NablaTcp` through TOT's `/nabla/<n>` tunnel.
 pub fn query_txid<N: NablaTransport>(
     nabla: &N,
     nabla_addresses: &[String],
     txid_hex: &str,
-) -> Option<serde_json::Value> {
-    // Fan out to 3 picker-chosen nodes. The query is idempotent and
-    // every node's attestation is equivalent (they all signed the same
-    // (txid, status, tick) tuple); we take the first OK response.
-    // `nabla_addresses` is preserved for callers but the picker is the
-    // source of truth (matches `query_nabla_txid` in redeem.rs).
-    let _ = nabla_addresses;
-    let txid_bytes = match hex::decode(txid_hex) {
-        Ok(b) if b.len() == 32 => b,
-        _ => return None,
-    };
-    let results = crate::nabla_picker::fan_out_nabla(
-        &crate::runtime::runtime().nabla_picker,
-        nabla,
-        3,
-        |nabla, tcp_addr| {
-            let txid: [u8; 32] = txid_bytes
-                .as_slice()
-                .try_into()
-                .expect("txid_bytes len-checked == 32 above");
-            let req = axiom_core_logic::nabla_wire::WireMessage::QueryTxidRequest(
-                axiom_core_logic::wire_client::QueryTxidRequest { txid },
-            );
-            let resp_body = nabla_wire_request(
-                nabla, tcp_addr,
-                &req,
-                "QueryTxidResponse",
-            )?;
-            // `cbor_to_json` maps `Value::Bytes` → JSON array of integers,
-            // which is the shape downstream consumers expect for the
-            // [u8; 32] / Vec<u8> fields. No separate hex-decode step is
-            // needed on the TCP path.
-            cbor_to_json(&resp_body).ok_or_else(|| {
-                axiom_sdk_core::errors::SdkError::retryable(
-                    axiom_sdk_core::errors::ErrorCode::InternalError,
-                    "QueryTxidResponse: cbor_to_json failed".to_string(),
-                )
-            })
-        },
+) -> Option<axiom_core_logic::wire_client::QueryTxidResponse> {
+    crate::redeem::query_nabla_txid(nabla, nabla_addresses, txid_hex)
+}
+
+/// Ark L Phase 2 — fetch a fresh, Nabla-signed OODS reading (the live tick).
+///
+/// Sends the standalone `OodsReadingRequest` to each address until one returns a
+/// signed `NablaOodsAttestation`. The reading is about the NODE (network size +
+/// its NBC baseline), carrying a Nabla-signed and NBC/grandparent-anchored tick.
+/// Returns the raw attestation; the CALLER must verify it
+/// (`validation::verify_oods_attestation`) before trusting the tick. `None` when
+/// no node is reachable or none has an NBC loaded.
+pub fn fetch_oods_attestation<N: NablaTransport>(
+    nabla: &N,
+    nabla_addresses: &[String],
+) -> Option<axiom_core_logic::types::NablaOodsAttestation> {
+    let req = axiom_core_logic::nabla_wire::WireMessage::OodsReadingRequest(
+        axiom_core_logic::wire_client::OodsReadingRequest {},
     );
-    results.into_iter().find_map(|r| r.ok())
+    for addr in nabla_addresses {
+        if let Ok(resp_body) = nabla_wire_request(nabla, addr, &req, "OodsReadingResponse") {
+            if let Ok(resp) = resp_body
+                .deserialized::<axiom_core_logic::wire_client::OodsReadingResponse>()
+            {
+                if let Some(att) = resp.attestation {
+                    return Some(att);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Ark L Phase 2 — the RECEIVER's accept decision on incoming Ark/scarred value,
+/// with the liveness gate L firing on a REAL network measurement.
+///
+/// 1. Fetches a fresh, Nabla-signed OODS reading (the live tick).
+/// 2. VERIFIES it (`verify_oods_attestation`: Ed25519 reading-sig + NBC anchor) —
+///    an unverifiable reading is treated as "no measurement" (L neutral), never
+///    trusted.
+/// 3. Calls the real `ark::evaluate_ci` with `live_tick = Some(verified tick)`
+///    when the network is reachable+attested, else `None` (receiver dark).
+///
+/// CoreID-NEUTRAL: `evaluate_ci` and `verify_oods_attestation` run NATIVELY here —
+/// acceptance is the receiver's LOCAL decision, not a witnessed Core mode.
+/// `sender_nabla_healthy`: the sender's carried Nabla health, read from the
+/// presented k=3 receipt's `oods_flag.healthy` — TIGHTEN-ONLY (paper3 v0.18 §6);
+/// pass `true` for a flagless receipt.
+pub fn evaluate_ark_ci_live<N: NablaTransport>(
+    nabla: &N,
+    nabla_addresses: &[String],
+    sender_ci: &axiom_core_logic::types::ConfidenceIndex,
+    ark_amount: u64,
+    now: u64,
+    sender_nabla_healthy: bool,
+) -> axiom_core_logic::ark::CIStatus {
+    let live_tick: Option<u64> = fetch_oods_attestation(nabla, nabla_addresses).and_then(|att| {
+        axiom_core_logic::validation::verify_oods_attestation(&att)
+            .ok()
+            .map(|_| att.tick)
+    });
+    axiom_core_logic::ark::evaluate_ci(sender_ci, now, ark_amount, live_tick, sender_nabla_healthy)
 }
 
 
@@ -1045,12 +1634,13 @@ pub fn probe_nabla_mode<N: NablaTransport>(
 /// unreachable, all nodes returned CONFLICT/CONFIRMED, or proof was
 /// malformed).  A `None` outcome is the partition path: the redeem
 /// will ship without a proof and the resulting FACT link will be
-/// scarred, healed later via supplemental registration.
 pub fn register_cheque_claim<N: NablaTransport>(
     nabla: &N,
     nabla_addresses: &[String],
     txid_hex: &str,
-    client_pk: &[u8],
+    // YPX-022 §2.1.2a (KI#205): the claim is AUTHENTICATED — the claimant's
+    // key pair + own address, so the ONE builder can sign it.
+    claimant: &axiom_sdk_core::redeem::ChequeClaimant<'_>,
 ) -> Option<axiom_core_logic::types::ChequeClaimProof> {
     // TCP CBOR wire (CLAUDE.md §8).  After the type-unification
     // refactor (2026-05-14) the Nabla `RegisterChequeClaimResponse`
@@ -1061,9 +1651,19 @@ pub fn register_cheque_claim<N: NablaTransport>(
         Ok(b) if b.len() == 32 => b,
         _ => return None,
     };
-    if client_pk.len() != 32 {
+    if claimant.public_key.len() != 32 {
         return None;
     }
+    // YP §16.14.12 v2.19.0 (KI#149) / §17.3.1.4 (KI#150): the claim registers
+    // under the claimant's STATE CLASS (3 online, 0 Ark), derived from its
+    // address — never a literal. No tier → no claim.
+    let k_tier = axiom_sdk_core::wallet_id_state_class_k(claimant.wallet_address)?;
+    let cheque_id: [u8; 32] = cheque_id_bytes
+        .as_slice()
+        .try_into()
+        .expect("cheque_id_bytes len-checked == 32 above");
+    // ONE builder (Pattern 1): address + claim_sig over Core's payload.
+    let signed = axiom_sdk_core::redeem::build_signed_cheque_claim(claimant, cheque_id, k_tier).ok()?;
 
     let _ = nabla_addresses;
     let results = crate::nabla_picker::fan_out_nabla(
@@ -1071,15 +1671,8 @@ pub fn register_cheque_claim<N: NablaTransport>(
         nabla,
         3,
         |nabla, tcp_addr| {
-            let cheque_id: [u8; 32] = cheque_id_bytes
-                .as_slice()
-                .try_into()
-                .expect("cheque_id_bytes len-checked == 32 above");
             let req = axiom_core_logic::nabla_wire::WireMessage::RegisterChequeClaimRequest(
-                axiom_core_logic::wire_client::RegisterChequeClaimRequest {
-                    cheque_id,
-                    client_pk: client_pk.to_vec(),
-                },
+                signed.clone(),
             );
             let resp_body = nabla_wire_request(
                 nabla, tcp_addr,
@@ -1179,19 +1772,15 @@ pub fn register_recall<N: NablaTransport>(
             };
             let status = lookup("status").and_then(|v| v.as_text()).unwrap_or("");
             if status != "OK" {
+                // CLAIMED (YPX-022 §2.1.2a, KI#205 — the authenticated claim
+                // is the delivery terminal → typed RecallRefusedClaimed) /
                 // REDEEMED / NOT_REGISTERED / TOO_EARLY / TOO_LATE / CONFLICT /
                 // ALREADY_RECALLED — all fatal for this recall attempt; the
-                // wallet keeps its (unchanged) state. Carry the server's
-                // legible sentence through verbatim.
+                // wallet keeps its (unchanged) state. ONE reader of the
+                // vocabulary, shared with the WASM heal machine; the server's
+                // legible sentence travels verbatim.
                 let server_msg = lookup("error").and_then(|v| v.as_text()).unwrap_or("");
-                return Err(axiom_sdk_core::errors::SdkError::fatal(
-                    axiom_sdk_core::errors::ErrorCode::InternalError,
-                    if server_msg.is_empty() {
-                        format!("register_recall refused: {status}")
-                    } else {
-                        format!("register_recall refused ({status}): {server_msg}")
-                    },
-                ));
+                return Err(axiom_sdk_core::machines::heal::recall_refusal_error(status, server_msg));
             }
             let att_val = lookup("attestation").ok_or_else(|| {
                 axiom_sdk_core::errors::SdkError::fatal(
@@ -1233,6 +1822,146 @@ pub fn register_recall<N: NablaTransport>(
     Err(first_err.unwrap_or_else(|| axiom_sdk_core::errors::SdkError::retryable(
         axiom_sdk_core::errors::ErrorCode::NetworkTimeout,
         "register_recall: no Nabla node responded".to_string(),
+    )))
+}
+
+/// Parse a `FobClaimAttestationResponse` body (already unwrapped from its
+/// externally-tagged envelope by `nabla_wire_request`). Split out of the
+/// fan-out closure so the wire-shape contract is unit-testable.
+fn parse_fob_claim_attestation_response(
+    resp_body: &ciborium::Value,
+) -> Result<axiom_core_logic::types::FobClaimAttestation, axiom_sdk_core::errors::SdkError> {
+    let resp_map = resp_body.as_map().ok_or_else(|| {
+        axiom_sdk_core::errors::SdkError::fatal(
+            axiom_sdk_core::errors::ErrorCode::InternalError,
+            "FobClaimAttestation response is not a CBOR map".to_string(),
+        )
+    })?;
+    let lookup = |key: &str| -> Option<&ciborium::Value> {
+        resp_map.iter().find(|(k, _)| k.as_text() == Some(key)).map(|(_, v)| v)
+    };
+    let status = lookup("status").and_then(|v| v.as_text()).unwrap_or("");
+    if status != "OK" {
+        // NO_POOL (empty/absent — nothing to claim yet) / NOT_LINKED (no
+        // registered pool linkage) / NOT_AUTHORITATIVE (bloom node — the
+        // fan-out's other picks may still answer).
+        return Err(axiom_sdk_core::errors::SdkError::fatal(
+            axiom_sdk_core::errors::ErrorCode::InternalError,
+            format!("fob claim attestation refused: {status}"),
+        ));
+    }
+    let att_val = lookup("attestation").ok_or_else(|| {
+        axiom_sdk_core::errors::SdkError::fatal(
+            axiom_sdk_core::errors::ErrorCode::InternalError,
+            "FobClaimAttestation OK but attestation field missing".to_string(),
+        )
+    })?;
+    if att_val.is_null() {
+        return Err(axiom_sdk_core::errors::SdkError::fatal(
+            axiom_sdk_core::errors::ErrorCode::InternalError,
+            "FobClaimAttestation OK but attestation is null".to_string(),
+        ));
+    }
+    let mut buf = Vec::new();
+    ciborium::into_writer(att_val, &mut buf).map_err(|e| {
+        axiom_sdk_core::errors::SdkError::fatal(
+            axiom_sdk_core::errors::ErrorCode::InternalError,
+            format!("Fob claim attestation re-encode: {}", e),
+        )
+    })?;
+    ciborium::from_reader::<axiom_core_logic::types::FobClaimAttestation, _>(buf.as_slice())
+        .map_err(|e| axiom_sdk_core::errors::SdkError::fatal(
+            axiom_sdk_core::errors::ErrorCode::InternalError,
+            format!("Fob claim attestation deserialize: {}", e),
+        ))
+}
+
+/// §10.0 FOB fee-claim, step 1: the stake wallet fetches the Nabla claim
+/// attestation ("`BoundedFee[validator_id, is_dev]` is FULL at `amount`,
+/// claimant = `linked_wallet_id`"). Mirrors `register_recall`'s fan-out —
+/// first OK wins; a hashmap node answers authoritatively, bloom nodes
+/// refuse NOT_AUTHORITATIVE and the fan-out moves on.
+/// Contribution emission (YP §25.2.4): fetch this epoch's claim attestation
+/// for `req` — same fan-out and the same response shape as the fee claim.
+pub fn fetch_emission_claim_attestation<N: NablaTransport>(
+    nabla: &N,
+    req: axiom_core_logic::wire_client::EmissionClaimAttestationRequest,
+) -> Result<axiom_core_logic::types::FobClaimAttestation, axiom_sdk_core::errors::SdkError> {
+    // Only HASHMAP (recording) nodes serve pool attestations; the picker does not
+    // know which those are, so a three-pick fan-out reads as NOT_AUTHORITATIVE
+    // whenever it lands on bloom nodes (live gate 2026-09-14, twice in a row).
+    // Ask every known node, take the first attestation, and if none came prefer
+    // the answer of a node that WAS authoritative (a real refusal) over
+    // NOT_AUTHORITATIVE, which says nothing about the claim.
+    let results = crate::nabla_picker::fan_out_nabla(
+        &crate::runtime::runtime().nabla_picker,
+        nabla,
+        16,
+        |nabla, tcp_addr| {
+            let msg = axiom_core_logic::nabla_wire::WireMessage::EmissionClaimAttestationRequest(req.clone());
+            let resp_body = nabla_wire_request(nabla, tcp_addr, &msg, "FobClaimAttestationResponse")?;
+            parse_fob_claim_attestation_response(&resp_body)
+        },
+    );
+    let mut first_err = None;
+    let mut authoritative_err = None;
+    for r in results {
+        match r {
+            Ok(att) => return Ok(att),
+            Err(e) => {
+                // A refusal is FATAL-recovery ("the node did its job, the answer is
+                // no"); a dead node is RETRY-recovery and NOT_AUTHORITATIVE is a
+                // bloom node — neither says anything about the claim.
+                use axiom_sdk_core::Recovery;
+                let informative = matches!(e.recovery, Recovery::Fatal)
+                    && !e.message.contains("NOT_AUTHORITATIVE");
+                if informative && authoritative_err.is_none() {
+                    authoritative_err = Some(e);
+                } else if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    Err(authoritative_err.or(first_err).unwrap_or_else(|| axiom_sdk_core::errors::SdkError::retryable(
+        axiom_sdk_core::errors::ErrorCode::NetworkTimeout,
+        "fetch_emission_claim_attestation: no Nabla node responded".to_string(),
+    )))
+}
+
+pub fn fetch_fob_claim_attestation<N: NablaTransport>(
+    nabla: &N,
+    validator_id: [u8; 32],
+    is_dev: bool,
+) -> Result<axiom_core_logic::types::FobClaimAttestation, axiom_sdk_core::errors::SdkError> {
+    let results = crate::nabla_picker::fan_out_nabla(
+        &crate::runtime::runtime().nabla_picker,
+        nabla,
+        3,
+        |nabla, tcp_addr| {
+            let req = axiom_core_logic::nabla_wire::WireMessage::FobClaimAttestationRequest(
+                axiom_core_logic::wire_client::FobClaimAttestationRequest {
+                    validator_id,
+                    is_dev,
+                },
+            );
+            let resp_body = nabla_wire_request(nabla, tcp_addr, &req, "FobClaimAttestationResponse")?;
+            parse_fob_claim_attestation_response(&resp_body)
+        },
+    );
+    // First OK wins; else the FIRST node's error verbatim (§2 legible errors).
+    let mut first_err = None;
+    for r in results {
+        match r {
+            Ok(att) => return Ok(att),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| axiom_sdk_core::errors::SdkError::retryable(
+        axiom_sdk_core::errors::ErrorCode::NetworkTimeout,
+        "fetch_fob_claim_attestation: no Nabla node responded".to_string(),
     )))
 }
 
@@ -1325,6 +2054,37 @@ pub fn build_consultation_set(
     pick
 }
 
+/// §4.6 verdict of [`verify_cheque`] — the typed result (KI#242: it was a
+/// `serde_json::Value` assembled with `json!`). The Serialize keys are the ones
+/// that Value carried, so the Python / FFI surfaces that `serde_json` it at THEIR
+/// boundary emit the same object: `claim_proof_b64` and `sender_registered` are
+/// present only on the outcomes that used to carry them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ChequeVerdict {
+    pub status: ChequeVerdictStatus,
+    pub scar_count: u32,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_proof_b64: Option<String>,
+    /// YPX-010 §14 — set (to the fail-closed readiness bit) on CLEAN / SCARRED.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_registered: Option<bool>,
+}
+
+/// The four §4.6 outcomes, serialized as the UPPERCASE strings the untyped
+/// result used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ChequeVerdictStatus { Clean, Scarred, Wait, Reject }
+
+impl ChequeVerdict {
+    fn new(status: ChequeVerdictStatus, scar_count: u32, reason: impl Into<String>) -> Self {
+        ChequeVerdict { status, scar_count, reason: reason.into(), claim_proof_b64: None, sender_registered: None }
+    }
+    fn wait(reason: impl Into<String>) -> Self { Self::new(ChequeVerdictStatus::Wait, 0, reason) }
+    fn reject(reason: impl Into<String>) -> Self { Self::new(ChequeVerdictStatus::Reject, 0, reason) }
+}
+
 /// §4.6 FAIL-CLOSED negative signal (1-of-N). If ANY consulted node reports the
 /// sender wallet as `BANNED` / `FROZEN` / `TAINTED`, the receiver HARD-BLOCKS the
 /// redeem (returns a REJECT result). One honest detector beats any number of
@@ -1340,25 +2100,27 @@ pub fn build_consultation_set(
 /// matched PascalCase "Banned" and therefore NEVER FIRED — the §4.6 BANNED gate was
 /// silently dead until this fix.
 fn fail_closed_negative_signal(
-    responses: &[serde_json::Value],
+    responses: &[axiom_core_logic::wire_client::QueryWalletStateResponse],
     where_suffix: &str,
-) -> Option<serde_json::Value> {
+) -> Option<ChequeVerdict> {
+    // Adversary simulation (test-only feature, default OFF): a rewritten SDK simply
+    // does not ask. Everything after this point must hold without the warning.
+    #[cfg(feature = "adversary-sim")]
+    if std::env::var("AXIOM_ADVERSARY_SKIP_BAN_PRECHECK").as_deref() == Ok("1") {
+        eprintln!("[ADVERSARY-SIM] §4.6 BANNED/FROZEN warning SKIPPED{where_suffix} — \
+                   behaving like a rewritten SDK; the protocol must hold without it");
+        return None;
+    }
     for r in responses {
-        match r.get("wallet_status").and_then(|v| v.as_str()) {
-            Some("BANNED") => {
-                return Some(serde_json::json!({
-                    "status": "REJECT", "scar_count": 0,
-                    "reason": format!("sender BANNED{where_suffix}")
-                }));
+        match r.wallet_status.as_str() {
+            "BANNED" => {
+                return Some(ChequeVerdict::reject(format!("sender BANNED{where_suffix}")));
             }
-            Some("FROZEN") | Some("TAINTED") => {
-                return Some(serde_json::json!({
-                    "status": "REJECT", "scar_count": 0,
-                    "reason": format!(
-                        "sender FROZEN/TAINTED{where_suffix} — a consulted Nabla detected a \
-                         fork/dispute (KI#34 fail-closed)"
-                    )
-                }));
+            "FROZEN" | "TAINTED" => {
+                return Some(ChequeVerdict::reject(format!(
+                    "sender FROZEN/TAINTED{where_suffix} — a consulted Nabla detected a \
+                     fork/dispute (KI#34 fail-closed)"
+                )));
             }
             _ => {}
         }
@@ -1384,7 +2146,7 @@ fn widen_for_detectors<N: NablaTransport>(
     already: &[String],
     wallet_pk_hex: &str,
     extra_cap: usize,
-) -> Option<serde_json::Value> {
+) -> Option<ChequeVerdict> {
     if extra_cap == 0 {
         return None;
     }
@@ -1398,7 +2160,7 @@ fn widen_for_detectors<N: NablaTransport>(
         }
         extra.push(addr);
     }
-    let responses: Vec<serde_json::Value> = extra
+    let responses: Vec<axiom_core_logic::wire_client::QueryWalletStateResponse> = extra
         .iter()
         .filter_map(|a| {
             let r = query_wallet_state(nabla, a, wallet_pk_hex);
@@ -1414,9 +2176,14 @@ pub fn verify_cheque<N: NablaTransport>(
     nabla_addresses: &[String],
     sender_wallet_pk: &[u8],
     cheque_txid_hex: &str,
+    // The RECEIVER's own identity — the claim below registers under its class
+    // and, since YPX-022 §2.1.2a (KI#205), is SIGNED by its key over its
+    // address; `claimant.wallet_address` is the address the cheque names.
+    claimant: &axiom_sdk_core::redeem::ChequeClaimant<'_>,
     fact_chain_scar_count: u32,
     cheque_nabla_hint: Option<&axiom_core_logic::types::NablaHint>,
-) -> serde_json::Value {
+) -> ChequeVerdict {
+    let claimant_wallet_id = claimant.wallet_address;
     const TICK_INTERVAL_SECS: u64 = 5;
     const TIMER_A_WAIT_SECS: u64 = TICK_INTERVAL_SECS;
     const MATURITY_TICKS_MIN: u64 = 5;
@@ -1426,8 +2193,15 @@ pub fn verify_cheque<N: NablaTransport>(
     const POSITIVE_QUORUM: usize = 2;
 
     if nabla_addresses.is_empty() {
-        return serde_json::json!({"status": "WAIT", "scar_count": 0, "reason": "no Nabla nodes"});
+        return ChequeVerdict::wait("no Nabla nodes");
     }
+    // YP §16.14.12 v2.19.0 (KI#149) / §17.3.1.4 (KI#150): the claim registers
+    // under the claimant's STATE CLASS (3 online, 0 Ark), derived from its
+    // address — never a literal. Fail closed: no tier, no claim.
+    let claimant_k_tier = match axiom_sdk_core::wallet_id_state_class_k(claimant_wallet_id) {
+        Some(k) => k,
+        None => return ChequeVerdict::reject("claimant wallet id decodes no tier"),
+    };
 
     let wallet_pk_hex = hex::encode(sender_wallet_pk);
 
@@ -1450,7 +2224,7 @@ pub fn verify_cheque<N: NablaTransport>(
     );
 
     if pick_set.is_empty() {
-        return serde_json::json!({"status": "WAIT", "scar_count": 0, "reason": "no Nabla nodes"});
+        return ChequeVerdict::wait("no Nabla nodes");
     }
     // No more http_addrs derivation — query_wallet_state is TCP CBOR
     // post-migration. `register_cheque_claim` (below) was already
@@ -1473,7 +2247,7 @@ pub fn verify_cheque<N: NablaTransport>(
     }
 
     if responses_1.is_empty() {
-        return serde_json::json!({"status": "WAIT", "scar_count": 0, "reason": "all Nabla nodes unreachable"});
+        return ChequeVerdict::wait("all Nabla nodes unreachable");
     }
 
     // ── FAIL-CLOSED negative signal (1-of-N): any consulted node reporting the
@@ -1506,18 +2280,39 @@ pub fn verify_cheque<N: NablaTransport>(
     // (Core verifies the signature and NBC trust chain).  Stored as the
     // CBOR-encoded `ChequeClaimProof`, base64'd for JSON-friendly
     // round-trip through the verify_result map.
+    // YPX-010 §14 — readiness travels with the claim. Fail closed: this stays
+    // false unless a node explicitly tells us the sender's tx IS registered.
+    let mut sender_registered = false;
     let mut claim_proof_b64: Option<String> = None;
-    if cheque_id_bytes.len() == 32 {
+    // ⚠ SEMANTIC CHANGE 2026-09-25 (KI#205, YPX-022 §2.1.2a) — read before
+    // "fixing" either side. Until this build the claim this loop registered
+    // carried `client_pk: sender_wallet_pk` — the SENDER's key — on purpose:
+    // Core CL5 Step 3.5b documents it as the "legacy semantic" and explicitly
+    // does NOT bind the proof's `client_pk` to `receiver_pk` because of it
+    // (`core/logic/src/modes.rs`, the NB above the claim_sig check); the
+    // asymmetry was also what turned the soak's replay redeem into a claim
+    // CONFLICT (attacker claims under receiver_pk, hits the sender_pk entry).
+    // An AUTHENTICATED claim cannot keep that: `claim_sig` is verified by
+    // Nabla AND by Core under the proof's own `client_pk`, and the address it
+    // binds is the claimant's, so `client_pk` MUST now be the RECEIVER's key —
+    // the one that signs. The ONE builder makes a sender-keyed claim
+    // unbuildable here; a replay claim from another key is now refused by
+    // signature (CLAIM_UNAUTHENTICATED), not by CONFLICT. The proof this loop
+    // captures is the one the redeem ships to CL5 (`claim_proof_b64`).
+    let signed_claim = if cheque_id_bytes.len() == 32 {
+        let cheque_id: [u8; 32] = cheque_id_bytes
+            .as_slice()
+            .try_into()
+            .expect("cheque_id_bytes len-checked == 32 above");
+        // §14 — the class is the claimant's, derived above.
+        axiom_sdk_core::redeem::build_signed_cheque_claim(claimant, cheque_id, claimant_k_tier).ok()
+    } else {
+        None
+    };
+    if let Some(signed) = signed_claim {
         for tcp_addr in &pick_set {
-            let cheque_id: [u8; 32] = cheque_id_bytes
-                .as_slice()
-                .try_into()
-                .expect("cheque_id_bytes len-checked == 32 above");
             let req = axiom_core_logic::nabla_wire::WireMessage::RegisterChequeClaimRequest(
-                axiom_core_logic::wire_client::RegisterChequeClaimRequest {
-                    cheque_id,
-                    client_pk: sender_wallet_pk.to_vec(),
-                },
+                signed.clone(),
             );
             if let Ok(resp_body) = nabla_wire_request(
                 nabla, tcp_addr,
@@ -1536,6 +2331,12 @@ pub fn verify_cheque<N: NablaTransport>(
                 if status == "CONFLICT" {
                     claim_conflicts += 1;
                     continue;
+                }
+                // Capture readiness BEFORE the status filter: a CONFLICT or
+                // non-OK answer still tells us whether the sender registered,
+                // and a receiver deciding what to redeem wants that either way.
+                if let Some(ciborium::Value::Bool(b)) = lookup("sender_registered") {
+                    if *b { sender_registered = true; }
                 }
                 if status != "OK" {
                     continue;
@@ -1569,10 +2370,7 @@ pub fn verify_cheque<N: NablaTransport>(
         }
     }
     if claim_conflicts > 0 {
-        return serde_json::json!({
-            "status": "WAIT", "scar_count": 0,
-            "reason": format!("cheque claim CONFLICT on {}/3 nodes", claim_conflicts)
-        });
+        return ChequeVerdict::wait(format!("cheque claim CONFLICT on {}/3 nodes", claim_conflicts));
     }
 
     // ── Sender state agreement (positive signal — 2-of-N) ───
@@ -1592,23 +2390,24 @@ pub fn verify_cheque<N: NablaTransport>(
     // Timer A cycle to give gossip time to converge. The Nabla
     // idempotent retry path + supplemental registration design
     // (YP §17.9.4.3) keeps this window short in practice.
-    let extract_state = |r: &serde_json::Value| -> Vec<u8> {
-        r.get("current_state").and_then(|v| {
-            if let Some(arr) = v.as_array() {
-                Some(arr.iter().filter_map(|x| x.as_u64().map(|n| n as u8)).collect::<Vec<u8>>())
-            } else if let Some(s) = v.as_str() {
-                hex::decode(s).ok()
-            } else {
-                None
-            }
-        }).unwrap_or_else(|| vec![0u8; 32])
-    };
+    // KI#242: `current_state` is read from the typed answer (the `Value` walk
+    // this replaced also accepted a hex STRING; the node sends `Vec<u8>`).
+    //
+    // ⚠ READ BEFORE "FIXING" (KI#242 rewrite, 2026-10-02 — behaviour PRESERVED,
+    // not endorsed): a NOT_FOUND answer carries `current_state: []`
+    // (`nabla_node.rs` query handler), and `[]` is not the 32-zero sentinel, so
+    // NOT_FOUND answers DO form a "state group" here — exactly as the JSON walk
+    // did (it only mapped a MISSING key to zeros). All-NOT_FOUND therefore reaches
+    // the maturity step and ends SCARRED (with the claim proof attached) rather
+    // than WAIT ("sender not registered yet"). Excluding `[]` would turn a
+    // never-registering sender's cheque into a redeem that can never capture its
+    // claim proof (WAIT carries none) — contrary to "reported, not enforced"
+    // below. Changing it is a ruling, not a refactor.
     let zero_state = vec![0u8; 32];
     let mut state_groups: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
     for r in &responses_1 {
-        let s = extract_state(r);
-        if s != zero_state {
-            *state_groups.entry(s).or_insert(0) += 1;
+        if r.current_state != zero_state {
+            *state_groups.entry(r.current_state.clone()).or_insert(0) += 1;
         }
     }
     let majority_state = state_groups.iter()
@@ -1617,20 +2416,15 @@ pub fn verify_cheque<N: NablaTransport>(
 
     match majority_state {
         None => {
-            return serde_json::json!({
-                "status": "WAIT", "scar_count": 0,
-                "reason": "sender not registered yet — no node has state (waiting for propagation)"
-            });
+            return ChequeVerdict::wait(
+                "sender not registered yet — no node has state (waiting for propagation)");
         }
         Some((_, count)) if count < POSITIVE_QUORUM => {
-            return serde_json::json!({
-                "status": "WAIT", "scar_count": 0,
-                "reason": format!(
-                    "sender state agreement insufficient — only {}/{} nodes report a known state \
-                     (need {} for positive quorum, waiting for propagation)",
-                    count, responses_1.len(), POSITIVE_QUORUM,
-                )
-            });
+            return ChequeVerdict::wait(format!(
+                "sender state agreement insufficient — only {}/{} nodes report a known state \
+                 (need {} for positive quorum, waiting for propagation)",
+                count, responses_1.len(), POSITIVE_QUORUM,
+            ));
         }
         Some(_) => {} // ≥ POSITIVE_QUORUM agree — proceed
     }
@@ -1676,14 +2470,14 @@ pub fn verify_cheque<N: NablaTransport>(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let mature_count = responses_2.iter()
-        .filter_map(|r| r.get("registration_tick").and_then(|v| v.as_u64()))
+        .map(|r| r.registration_tick)
         .filter(|&tick| tick > 0 && now.saturating_sub(tick) / TICK_INTERVAL_SECS >= MATURITY_TICKS_MIN)
         .count();
     // Fall back to responses_1 for nodes that didn't answer the second
     // wave — preserves the existing "use whatever we have" semantics
     // when the second poll loses nodes to transient connectivity.
     let mature_count_fallback = responses_1.iter()
-        .filter_map(|r| r.get("registration_tick").and_then(|v| v.as_u64()))
+        .map(|r| r.registration_tick)
         .filter(|&tick| tick > 0 && now.saturating_sub(tick) / TICK_INTERVAL_SECS >= MATURITY_TICKS_MIN)
         .count();
     let effective_mature_count = mature_count.max(mature_count_fallback);
@@ -1693,26 +2487,32 @@ pub fn verify_cheque<N: NablaTransport>(
     // mirrors the prior implementation's "responses_1[0].registration_tick"
     // but agnostic to which node responded first.
     let registration_tick = responses_1.iter()
-        .filter_map(|r| r.get("registration_tick").and_then(|v| v.as_u64())).find(|&t| t > 0)
+        .map(|r| r.registration_tick).find(|&t| t > 0)
         .unwrap_or(0);
 
-    // Build the result JSON, attaching the captured claim_proof_b64
+    // Build the verdict, attaching the captured claim_proof_b64
     // (if any) so the redeem flow can lift it into its CL5 payload.
-    let with_proof = |mut v: serde_json::Value| -> serde_json::Value {
-        if let Some(ref p) = claim_proof_b64 {
-            v.as_object_mut().map(|m| m.insert(
-                "claim_proof_b64".to_string(),
-                serde_json::Value::String(p.clone()),
-            ));
-        }
+    let with_proof = |status: ChequeVerdictStatus, reason: String| -> ChequeVerdict {
+        let mut v = ChequeVerdict::new(status, fact_chain_scar_count, reason);
+        v.claim_proof_b64 = claim_proof_b64.clone();
+        // YPX-010 §14 — surface per-txid readiness on EVERY outcome.
+        //
+        // Distinct from the sender-state quorum above: that asks "does any node
+        // know this sender at all?", this asks "is THIS cheque's transaction
+        // registered?". A sender can be well known and this particular send
+        // still unregistered, which is precisely the cheque that produces a
+        // link the receiver can never register.
+        //
+        // Reported, not enforced — Core allows scarred money and leaves the
+        // choice to the receiver. A wallet holding a backlog should skip these;
+        // a wallet redeeming one cheque from a trusted party may proceed.
+        v.sender_registered = Some(sender_registered);
         v
     };
 
     // 2-of-N maturity quorum check.
     if effective_mature_count >= POSITIVE_QUORUM {
-        return with_proof(serde_json::json!({
-            "status": "CLEAN", "scar_count": fact_chain_scar_count, "reason": "ok"
-        }));
+        return with_proof(ChequeVerdictStatus::Clean, "ok".to_string());
     }
 
     // Below quorum — distinguish "we have data but it's immature" from
@@ -1727,21 +2527,16 @@ pub fn verify_cheque<N: NablaTransport>(
         } else {
             0
         };
-        return with_proof(serde_json::json!({
-            "status": "SCARRED", "scar_count": fact_chain_scar_count,
-            "reason": format!(
-                "maturity quorum insufficient — {}/{} nodes report mature \
-                 (need {}); ~{}s until any single node reaches maturity",
-                effective_mature_count, responses_2.len().max(responses_1.len()),
-                POSITIVE_QUORUM, remaining,
-            )
-        }));
+        return with_proof(ChequeVerdictStatus::Scarred, format!(
+            "maturity quorum insufficient — {}/{} nodes report mature \
+             (need {}); ~{}s until any single node reaches maturity",
+            effective_mature_count, responses_2.len().max(responses_1.len()),
+            POSITIVE_QUORUM, remaining,
+        ));
     }
 
-    with_proof(serde_json::json!({
-        "status": "SCARRED", "scar_count": fact_chain_scar_count,
-        "reason": "no registration_tick from any node — maturity unknown"
-    }))
+    with_proof(ChequeVerdictStatus::Scarred,
+               "no registration_tick from any node — maturity unknown".to_string())
 }
 
 /// Query a single Nabla node for wallet state. Closes the 6th of 7
@@ -1752,17 +2547,22 @@ pub fn verify_cheque<N: NablaTransport>(
 /// variant directly.
 ///
 /// `tcp_addr` is the picker's TCP address (e.g. "axiom-dev.mooo.com:7300"),
-/// not the HTTP-derived form. The CBOR response is converted to
-/// serde_json::Value so existing callers (`verify_cheque`) can keep
-/// reading fields like `wallet_status` / `current_state` without
-/// change — `cbor_to_json` maps `Value::Bytes` → JSON integer
-/// arrays, matching the shape ANTIE expects downstream for
-/// state-id / pubkey fields.
+/// not the HTTP-derived form. The CBOR body decodes straight into the Core
+/// type the node serializes ([`QueryWalletStateResponse`]).
+///
+/// ⚠ KI#242 (2026-10-02): this WAS `cbor_to_json(&resp_body)` → `Value`, read
+/// by key. That second codec silently DROPPED any map entry whose value it
+/// could not convert (a tag, a float) and any non-text key — a `wallet_status`
+/// arriving tagged vanished and read as "absent", i.e. NOT fail-closed. The
+/// typed decode either yields the field or refuses the answer
+/// (`ki242_tagged_wallet_status_is_not_dropped`).
+///
+/// [`QueryWalletStateResponse`]: axiom_core_logic::wire_client::QueryWalletStateResponse
 fn query_wallet_state<N: NablaTransport>(
     nabla: &N,
     tcp_addr: &str,
     wallet_pk_hex: &str,
-) -> Option<serde_json::Value> {
+) -> Option<axiom_core_logic::wire_client::QueryWalletStateResponse> {
     let wallet_pk_bytes = hex::decode(wallet_pk_hex).ok()?;
     if wallet_pk_bytes.len() != 32 {
         return None;
@@ -1779,7 +2579,14 @@ fn query_wallet_state<N: NablaTransport>(
         &req,
         "QueryWalletStateResponse",
     ).ok()?;
-    cbor_to_json(&resp_body)
+    decode_wallet_state_answer(&resp_body)
+}
+
+/// The ONE decode of a `QueryWalletStateResponse` body (the unit-test seam).
+fn decode_wallet_state_answer(
+    body: &ciborium::Value,
+) -> Option<axiom_core_logic::wire_client::QueryWalletStateResponse> {
+    body.deserialized().ok()
 }
 
 // ── Internal helpers ───────────────────────────────────────────
@@ -1803,8 +2610,8 @@ fn query_wallet_state<N: NablaTransport>(
 /// The other sigs are correct for their layers but Nabla rejects
 /// them as "invalid k=3 receipt: signature verification failed".
 ///
-/// Bytes-OR-Array extraction mirrors
-/// `axiom_core_logic::nabla_wire::K3Receipt::from_witness_values`.
+/// Bytes-OR-Array extraction mirrors the (now private) witness extractor
+/// behind `axiom_core_logic::nabla_wire::K3Receipt::from_witness_values_with_fees`.
 fn build_k3_receipt(
     old_state: &[u8],
     new_state: &[u8],
@@ -1943,8 +2750,16 @@ pub fn verify_nabla_reachable<N: NablaTransport>(
 
 
 #[allow(clippy::too_many_arguments)]
+// KI#46 — the client state-sig helpers live in ONE home:
+// `axiom_sdk_core::state_sig` (shared with the machine-path builder; the
+// nabla side mirrors them with pinned vectors — see that module's docs).
+pub(crate) use axiom_sdk_core::state_sig::compute_client_state_payload;
+
 fn build_register_message(
     wallet_pk: &[u8],
+    // TIER-ENCODED wallet address ("email/hex10") — the Nabla SMT key
+    // derives from THIS, not the pk (see `nabla_wallet_key`).
+    wallet_address: &str,
     old_state: &[u8],
     new_state: &[u8],
     tx_hash: &[u8],
@@ -1953,84 +2768,118 @@ fn build_register_message(
     // (redeem/genesis) registers; inert when fee_breakdown is empty.
     tx_amount: u64,
     // ONE txid domain / faithful receipts (2026-07-07, "Step 7"): the
-    // canonical Lambda/Core Receipt for THIS transition. When present, the
-    // K3Receipt ships the REAL commitment inputs (state_hash, wallet_seq,
-    // commitment_hash, epoch, fees, oods_flag, is_dev_class) so Nabla's
-    // commitment-chain verify and `verify_seq_proof` (the WI3/B2/dsfork
-    // machinery) can actually verify the k signatures. `None` only on the
-    // receipt-less recovery retries (PendingRegistration sweep) — those
-    // ship the legacy skeleton and carry no seq-proof weight.
-    canonical_receipt: Option<&axiom_core_logic::types::Receipt>,
+    // canonical Lambda/Core Receipt for THIS transition. The K3Receipt ships
+    // the REAL commitment inputs (state_hash, wallet_seq, commitment_hash,
+    // epoch, fees, oods_flag, is_dev_class) so Nabla's commitment-chain verify
+    // and `verify_seq_proof` can verify the k signatures.
+    // ⚠ ForkSettlement wave 2a (2026-09-28): NOT optional any more. The `None`
+    // arm shipped the legacy SKELETON K3Receipt (zeroed commitment inputs);
+    // Nabla's door step 5b′ refuses every such register (its zero
+    // commitment_hash reproduces no preimage and carries no witness quorum),
+    // and the wire now refuses to even DECODE a receipt without those fields.
+    // A caller that has no canonical receipt cannot register — it errors at its
+    // own site (`registration.rs::complete_registration`, the sweep).
+    canonical_receipt: &axiom_core_logic::types::Receipt,
+    // ForkSettlement wave 2a — the leg (`Registration::preimage`).
+    preimage: &axiom_core_logic::nabla_wire::LegPreimage,
     is_genesis_claim: bool,
     is_hal_reanchor: bool,
     is_recall: bool,
-    partial_bridge: Option<axiom_core_logic::nabla_wire::PartialBridgeReceipt>,
     claimant_wallet_id: String,
     is_dev_claim: bool,
     // YPX-001 §1.5.1a: Some(target) on a burn send's register.
     burn_target_tx_id: Option<[u8; 32]>,
+    // KI#46 — the wallet's Ed25519 sig over `compute_client_state_payload`.
+    // The flood/AE verify it against (bucket, new_state, tx_hash); an empty
+    // sig with the non-zero pk below made every node drop the flood.
+    client_state_sig: Vec<u8>,
+    // §10.0 FOB fee-claim: Some ONLY on the claim tx's register (taken
+    // one-shot from `wallet.fob_claim_pending` by the caller). Nabla
+    // verify #1 gates the register on it and sweeps the pool on ACCEPT.
+    fob_claim: Option<axiom_core_logic::types::FobClaimAttestation>,
+    // §5.2.2c KI#132 — the three preimage fields of `compute_state_hash` a
+    // Registration did not already carry. DECLARED, never trusted: Nabla
+    // recomputes the hash and compares it to the k-signed `receipt.state_hash`.
+    // They MUST be the same values the wallet committed for THIS transition, or
+    // the honest wallet fails its own check.
+    declared_balance: u64,
+    declared_hibernation_until: u64,
+    declared_wall_clock_lock: u64,
+    declared_emission_claimed_epoch: u64, // §4.2a — the sixth §15 field, same rule as the lock
+    declared_stake_floor_until: u64, // ValidatorJoin §6b.13 — the seventh §15 field, same rule
+    declared_wallet_format: axiom_core_logic::types::WalletFormat, // §6b.13 — the format block
 ) -> Vec<u8> {
-    use axiom_core_logic::nabla_wire::{
-        DeedTransaction, K3Receipt, Registration, WireMessage,
-    };
+    use axiom_core_logic::nabla_wire::{DeedTransaction, Registration, WireMessage};
 
-    // UMP-typed construction end-to-end (matches the SendMachine path
-    // at `sdk/core/src/machines/send.rs::build_register_message`). Both
-    // paths now construct the K3Receipt via the same
-    // K3Receipt::from_witness_values helper in nabla_wire — pulls
-    // `receipt_signature` off each WitnessSig (the Ed25519 sig over
-    // Nabla's receipt_sign_payload), NOT the consensus `signature`.
+    // UMP-typed construction end-to-end (matches the machine path at
+    // `sdk/core/src/machines/genesis_claim.rs::build_register_message`). Both
+    // construct the K3Receipt via `k3_receipt_from_canonical` — which pulls
+    // `receipt_signature` off each WitnessSig (the Ed25519 sig over Nabla's
+    // receipt_sign_payload), NOT the consensus `signature`.
 
-    let mut receipt_typed = match canonical_receipt {
-        Some(r) => {
-            // Faithful receipt: every commitment input comes from the
-            // canonical Receipt the k validators actually signed.
-            let mut rt = K3Receipt::from_witness_values_with_fees(
-                old_state, new_state, witness_sigs,
-                tx_amount, r.state_hash, r.new_wallet_seq,
-                r.commitment_hash, r.epoch, r.fee_breakdown.clone(),
-            );
-            rt.oods_flag = r.oods_flag;
-            rt.is_dev_class = r.is_dev_class;
-            rt
-        }
-        None => K3Receipt::from_witness_values(old_state, new_state, witness_sigs),
-    };
-    // Dev-class flag (`AXIOM_DESIGN_FactClassIsolation.md`).
-    // On the faithful path the SIGNED `r.is_dev_class` already landed above
-    // (it is what the commitment verify checks); the derived `is_dev_claim`
-    // covers the skeleton path. Rule R1: they agree for honest wallets —
-    // Nabla cross-checks at the deduction site either way.
-    if canonical_receipt.is_none() {
-        receipt_typed.is_dev_class = is_dev_claim;
-    }
+    // Faithful receipt: every commitment input comes from the canonical
+    // Receipt the k validators actually signed. ONE builder (KI#38): this site
+    // and the genesis_claim machine both hand-copied fields and both missed
+    // `confidence_index` when P3.6 landed — every k=3 send shipped ci=None, so
+    // seq proofs failed CARRIED-BUT-FAILED mesh-wide. Never copy fields here
+    // again; extend `k3_receipt_from_canonical` instead. The SIGNED
+    // `r.is_dev_class` lands through it (Rule R1: it agrees with the derived
+    // `is_dev_claim` below for honest wallets; Nabla cross-checks).
+    let receipt_typed = axiom_sdk_core::types::k3_receipt_from_canonical(
+        old_state, new_state, witness_sigs, tx_amount, canonical_receipt,
+    );
 
+    // Option-C ruling (2026-07-19): `wallet_id` IS the pk — the signed
+    // identity (`receipt_sign_payload` binds it) and the §10.4 ban key. The
+    // single-keypair tier collision is solved by `k_tier` below: Nabla
+    // buckets its sequential SMT by (pk, tier), so each tier keys its own
+    // chain while the pair stays ONE banable identity.
     let wallet_id: [u8; 32] = wallet_pk.try_into().unwrap_or([0u8; 32]);
+    // Fail-closed to Standard (3): a mangled own-address should never
+    // invent a novel bucket.
+    let k_tier: u8 = axiom_core_logic::wallet_id::extract_security_level(wallet_address)
+        .map(|(k, _)| k)
+        .unwrap_or(3);
     let old_state_arr: [u8; 32] = old_state.try_into().unwrap_or([0u8; 32]);
     let new_state_arr: [u8; 32] = new_state.try_into().unwrap_or([0u8; 32]);
     let tx_hash_arr: [u8; 32] = tx_hash.try_into().unwrap_or([0u8; 32]);
 
     let reg = Registration {
+        declared_balance,
+        declared_hibernation_until,
+        declared_wall_clock_lock,
+        declared_emission_claimed_epoch,
+        declared_stake_floor_until, // §6b.13
+        declared_wallet_format, // §6b.13
         wallet_id,
+        k_tier,
+        // §10.0: Some only on the claim tx's register (see param doc).
+        fob_claim,
         old_state: old_state_arr,
         new_state: new_state_arr,
         tx_hash: tx_hash_arr,
         receipt: receipt_typed,
-        client_pk: [0u8; 32],
-        client_sig: Vec::new(),
+        // The registrant's REAL Ed25519 key. Was [0u8; 32] (the known
+        // YPX-009 zero-pk gap) — harmless while the class defense bound
+        // against `wallet_id` (then bytes-equal to the pk), FATAL once the
+        // SMT key became tier-derived and the class anchor moved to
+        // `client_pk` (every genesis claim rejected ClassSignalMismatch).
+        client_pk: wallet_pk.try_into().unwrap_or([0u8; 32]),
+        // KI#46: MUST be a real sig — "non-zero pk + empty sig" made the
+        // gossip flood drop every SDK register mesh-wide for months
+        // ("Gossip: invalid client sig … — dropping"), leaving entries only
+        // on direct register targets while AE refused the proofless heads.
+        client_sig: client_state_sig,
         is_genesis_claim,
         is_hal_reanchor,
         is_recall,
-        // KI #5 advance-on-proof: `None` for every normal register; the
-        // heal-forward path attaches a verified bridge when recovering
-        // from a sub-quorum partial commit.
-        partial_bridge,
         // FACT class isolation: SDK passes BOTH the wallet_id string
         // and the derived class. Nabla cross-checks both at the
         // genesis-claim deduction site (defense in depth).
         claimant_wallet_id,
         is_dev_claim,
         burn_target_tx_id, // §1.5.1a — Some only on the burn send's register
+        preimage: preimage.clone(), // ForkSettlement wave 2a — door step 5b′ recomputes it
     };
 
     let deed_tx = DeedTransaction {
@@ -2055,6 +2904,8 @@ fn get_fact_confirmation<N: NablaTransport>(
     receipt: axiom_core_logic::wire_client::RegisterReceipt,
     _ack: &HashMap<String, ciborium::Value>,
     is_genesis_claim: bool,
+    // §5.2.3 subsidy tier: 0 = not a stake claim, 2 = Foundation, 3 = Community.
+    stake_claim_tier: u8,
     // Sticky Nabla (YPX-002 §3.2): the node whose Ack the register just
     // collected — its SMT provably holds (old→new), so its fact-confirm
     // signature binds without racing gossip. Tried first when Some.
@@ -2078,6 +2929,14 @@ fn get_fact_confirmation<N: NablaTransport>(
             old_state: old_state_arr,
             supplemental: true,
             is_genesis_claim,
+            // §5.2.3 — THIS is the leg that carries the subsidy tier. The pool
+            // grant fires in Nabla's `fact_confirm_core`, the same handler that
+            // grants the airdrop claim; the primary `Registration` only gossips
+            // pool state afterwards. An earlier version of this line hardcoded
+            // 0 with the comment "supplemental fact-confirm, never a subsidy
+            // claim" — WRONG, and it would have made every claim a silent
+            // no-op at the pool while the transaction itself succeeded.
+            stake_claim_tier,
             receipt: Some(receipt),
         },
     );
@@ -2104,6 +2963,11 @@ fn get_fact_confirmation<N: NablaTransport>(
         } else {
             owned_addrs.insert(0, sticky.to_string());
         }
+    }
+    // adversary-sim: the fact-confirm goes to the pinned door too (see `adversary_pinned_door`).
+    #[cfg(feature = "adversary-sim")]
+    if let Some(door) = adversary_pinned_door() {
+        owned_addrs = vec![door];
     }
 
     let mut hard_failures = 0;
@@ -2262,8 +3126,32 @@ fn apply_conf_to_link_by_txid_bytes(
                 };
             if verify_and_splice_conf(link_pairs, &typed) {
                 updated = true;
+                break; // spliced where it binds — done
             }
-            break; // tx_id is unique per chain — no point scanning more links
+            // KI#188 (2026-09-16) — KEEP SCANNING. This line used to be an
+            // unconditional `break` reading "tx_id is unique per chain — no
+            // point scanning more links". THAT PREMISE IS FALSE and is now
+            // refuted normatively in YPX-001 §1.2.1: a SELF-SEND (genesis
+            // claim, heal, burn, RECALL, HAL) writes TWO links under ONE txid
+            // — its send leg and its self-redeem leg — and a txid therefore
+            // identifies a TRANSACTION, never a LINK.
+            //
+            // Measured live (soak_r18, wallet s2r89548146_004): the claim's
+            // send leg db9c1fb2→867dba1a sat at index 0 already confirmed, the
+            // scarred redeem leg 867dba1a→37a394b6 at index 1. The supplemental
+            // confirmation, signed for the REDEEM leg, was tested against the
+            // SEND leg, failed to bind, and the `break` guaranteed the right
+            // link was never reached — so the entry retried forever and the
+            // wallet could not compress out of it (a scar blocks compression,
+            // §1.5). Same first-match family as KI#183's burn proof.
+            //
+            // The disambiguator is the BINDING, not the position:
+            // `verify_and_splice_conf` accepts only the link whose
+            // (prev, new) the conf was signed over, so scanning the rest
+            // cannot mis-splice — it only lets a valid conf reach its own
+            // link. RULE 5: this is bookkeeping, not a defence. Core's
+            // `verify_fact_link` re-checks the binding on every presentation
+            // and is what actually stops a forged or misplaced confirmation.
         }
     }
 
@@ -2682,40 +3570,7 @@ pub(crate) fn nabla_wire_request<N: NablaTransport>(
     Ok(body.clone())
 }
 
-pub(crate) fn cbor_to_json(v: &ciborium::Value) -> Option<serde_json::Value> {
-    use ciborium::Value;
-    match v {
-        Value::Null => Some(serde_json::Value::Null),
-        Value::Bool(b) => Some(serde_json::Value::Bool(*b)),
-        Value::Integer(i) => {
-            let n = i128::from(*i);
-            Some(serde_json::json!(n))
-        }
-        Value::Text(s) => Some(serde_json::Value::String(s.clone())),
-        Value::Bytes(b) => {
-            let arr: Vec<serde_json::Value> = b.iter()
-                .map(|&byte| serde_json::Value::Number(byte.into()))
-                .collect();
-            Some(serde_json::Value::Array(arr))
-        }
-        Value::Array(arr) => {
-            let vals: Vec<serde_json::Value> = arr.iter().filter_map(cbor_to_json).collect();
-            Some(serde_json::Value::Array(vals))
-        }
-        Value::Map(pairs) => {
-            let mut map = serde_json::Map::new();
-            for (k, v) in pairs {
-                if let Some(key) = k.as_text() {
-                    if let Some(val) = cbor_to_json(v) {
-                        map.insert(key.to_string(), val);
-                    }
-                }
-            }
-            Some(serde_json::Value::Object(map))
-        }
-        _ => None,
-    }
-}
+// (client state-sig tests live with the helpers: axiom_sdk_core::state_sig)
 
 #[cfg(test)]
 mod tests {
@@ -2724,32 +3579,115 @@ mod tests {
     use axiom_sdk_core::errors::SdkResult;
     use axiom_sdk_core::traits::NablaTransport;
 
+    /// A real-shaped node `QueryWalletStateResponse` (REGISTERED).
+    fn ws(status: &str) -> axiom_core_logic::wire_client::QueryWalletStateResponse {
+        axiom_core_logic::wire_client::QueryWalletStateResponse {
+            status: "REGISTERED".into(), wallet_id: [0xA1; 32], current_state: vec![0x42; 32],
+            tx_hash: vec![0x43; 32], root_hash: vec![0x44; 32], synced_to_tick: 1_700_000_050,
+            registration_tick: 1_700_000_000, wallet_status: status.into(), node_id: [0x45; 32],
+            nbc_issuer_pk: vec![0x46; 64], role: "writer".into(),
+        }
+    }
+
+    // KI#242: on TYPED answers. Mutation: drop the `"BANNED"` arm ⇒ RED.
     #[test]
     fn fail_closed_negative_signal_fires_on_uppercase_wire_strings() {
         // The Nabla node emits wallet_status UPPERCASE. Each negative status
         // hard-blocks (1-of-N). NORMAL / unknown / absent → no block.
-        let mk = |s: &str| serde_json::json!({ "wallet_status": s });
         for bad in ["BANNED", "FROZEN", "TAINTED"] {
-            let out = fail_closed_negative_signal(&[mk("NORMAL"), mk(bad)], "");
+            let out = fail_closed_negative_signal(&[ws("NORMAL"), ws(bad)], "");
             let v = out.expect("must REJECT on a single bad node (fail-closed 1-of-N)");
-            assert_eq!(v["status"], "REJECT", "{bad} must REJECT");
+            assert_eq!(v.status, ChequeVerdictStatus::Reject, "{bad} must REJECT");
+            assert_eq!(serde_json::to_value(&v).unwrap()["status"], "REJECT", "Python sees the old string");
         }
         // The PascalCase strings the OLD broken check used must NOT match the real
         // wire — proving why the prior gate was silently dead, and that we now use
         // the right casing.
         for stale in ["Banned", "Frozen", "Tainted"] {
             assert!(
-                fail_closed_negative_signal(&[mk(stale)], "").is_none(),
+                fail_closed_negative_signal(&[ws(stale)], "").is_none(),
                 "PascalCase {stale} is NOT what the node emits; must not falsely match"
             );
         }
         // All-clean → no block.
-        assert!(fail_closed_negative_signal(&[mk("NORMAL"), mk("NORMAL")], "").is_none());
-        // Missing field → no block (handled elsewhere as no-data).
-        assert!(fail_closed_negative_signal(&[serde_json::json!({})], "").is_none());
+        assert!(fail_closed_negative_signal(&[ws("NORMAL"), ws("NORMAL")], "").is_none());
+        // Empty (a NOT_FOUND answer) → no block (handled elsewhere as no-data).
+        assert!(fail_closed_negative_signal(&[ws("")], "").is_none());
         // suffix is surfaced in the reason.
-        let v = fail_closed_negative_signal(&[mk("FROZEN")], " on second check").unwrap();
-        assert!(v["reason"].as_str().unwrap().contains("on second check"));
+        let v = fail_closed_negative_signal(&[ws("FROZEN")], " on second check").unwrap();
+        assert!(v.reason.contains("on second check"));
+    }
+
+    // KI#242 — the wallet-state answer, encoded exactly as the node encodes it,
+    // decodes typed to what the old `cbor_to_json` walk read (`wallet_status`,
+    // `current_state`, `registration_tick`) — for BANNED, FROZEN, and a NOT_FOUND
+    // answer. Mutation: `decode_wallet_state_answer` → `None` ⇒ RED.
+    #[test]
+    fn ki242_wallet_state_typed_decode_equals_legacy_json_decode() {
+        use crate::redeem::txid_mock::{legacy_cbor_to_json, node_reply_body};
+        let mut not_found = ws("");
+        not_found.status = "NOT_FOUND".into();
+        not_found.current_state = Vec::new();
+        not_found.tx_hash = Vec::new();
+        not_found.registration_tick = 0;
+        for ans in [ws("BANNED"), ws("FROZEN"), ws("NORMAL"), not_found] {
+            let body = node_reply_body("QueryWalletStateResponse", &ans);
+            let old = legacy_cbor_to_json(&body).unwrap();
+            let new = decode_wallet_state_answer(&body).expect("typed decode");
+            assert_eq!(serde_json::to_value(&new).unwrap(), old, "every field identical");
+            // The three reads verify_cheque makes, old (by key) vs new (typed).
+            assert_eq!(old.get("wallet_status").and_then(|v| v.as_str()), Some(new.wallet_status.as_str()));
+            assert_eq!(old.get("registration_tick").and_then(|v| v.as_u64()), Some(new.registration_tick));
+            let old_state: Vec<u8> = old["current_state"].as_array().unwrap().iter()
+                .map(|x| x.as_u64().unwrap() as u8).collect();
+            assert_eq!(old_state, new.current_state);
+        }
+    }
+
+    // KI#242 — the defect class the JSON hop carried: `cbor_to_json` silently
+    // DROPPED a map value it could not convert (here a CBOR tag around the
+    // text), so a BANNED node's `wallet_status` read as ABSENT and the 1-of-N
+    // fail-closed gate let the redeem through. The typed decode carries the
+    // field (ciborium reads through the tag) and the gate fires. Measured, not
+    // inferred: the first assert pins the old loss.
+    // Mutation: decode through `legacy_cbor_to_json` + `from_value` instead ⇒ RED.
+    #[test]
+    fn ki242_tagged_wallet_status_is_not_dropped() {
+        use crate::redeem::txid_mock::{legacy_cbor_to_json, node_reply_body};
+        let mut body = node_reply_body("QueryWalletStateResponse", &ws("BANNED"));
+        if let ciborium::Value::Map(m) = &mut body {
+            for (k, v) in m.iter_mut() {
+                if k.as_text() == Some("wallet_status") {
+                    *v = ciborium::Value::Tag(0, Box::new(v.clone()));
+                }
+            }
+        }
+        let old = legacy_cbor_to_json(&body).unwrap();
+        assert!(old.get("wallet_status").is_none(), "the old codec DROPPED the tagged field");
+        let old_typed: axiom_core_logic::wire_client::QueryWalletStateResponse =
+            serde_json::from_value(old).unwrap();
+        assert!(fail_closed_negative_signal(&[old_typed], "").is_none(),
+                "…so the old path read BANNED as absent — the gate stayed open");
+
+        let new = decode_wallet_state_answer(&body).expect("typed decode reads through the tag");
+        assert_eq!(new.wallet_status, "BANNED");
+        assert_eq!(fail_closed_negative_signal(&[new], "").map(|v| v.status),
+                   Some(ChequeVerdictStatus::Reject), "the typed answer fails closed");
+    }
+
+    // KI#242 — the verdict's JSON at the Python/FFI boundary has exactly the old
+    // keys: no `claim_proof_b64` / `sender_registered` on WAIT/REJECT, both on a
+    // CLEAN/SCARRED that captured a proof.
+    #[test]
+    fn ki242_verdict_json_shape_matches_the_old_value() {
+        let w = serde_json::to_value(ChequeVerdict::wait("no Nabla nodes")).unwrap();
+        assert_eq!(w, serde_json::json!({"status": "WAIT", "scar_count": 0, "reason": "no Nabla nodes"}));
+        let mut c = ChequeVerdict::new(ChequeVerdictStatus::Clean, 2, "ok");
+        c.claim_proof_b64 = Some("cA==".into());
+        c.sender_registered = Some(false);
+        assert_eq!(serde_json::to_value(&c).unwrap(), serde_json::json!({
+            "status": "CLEAN", "scar_count": 2, "reason": "ok",
+            "claim_proof_b64": "cA==", "sender_registered": false}));
     }
 
     // ── state-divergence detection (heal-burn safety gate) ────
@@ -2969,7 +3907,7 @@ mod tests {
             *h.finalize().as_bytes()
         };
         let mut h = blake3::Hasher::new();
-        h.update(b"AXIOM_FACT_CONFIRM_V2");
+        h.update(b"AXIOM_FACT_CONFIRM");
         h.update(&tx_hash);
         h.update(new);
         h.update(&committed_at_tick.to_le_bytes());
@@ -3023,6 +3961,51 @@ mod tests {
             .find(|(k, _)| k.as_text() == Some("nabla_confirmation"))
             .map(|(_, v)| v);
         !matches!(conf, Some(Value::Null) | None)
+    }
+
+    #[test]
+    fn a_self_send_pair_splices_the_conf_into_the_leg_it_binds() {
+        // KI#188 — THE SELF-SEND SHAPE (YPX-001 §1.2.1). A genesis claim,
+        // heal, burn, RECALL or HAL writes TWO links under ONE txid: the send
+        // leg and the self-redeem leg. This is the live shape measured on
+        // wallet s2r89548146_004 (soak_r18):
+        //
+        //   link 0  tx=T  0x10 -> 0x11   (send leg,   already confirmed)
+        //   link 1  tx=T  0x11 -> 0x12   (redeem leg, SCARRED)
+        //
+        // The supplemental conf is signed for the REDEEM leg. Before the fix
+        // the scan stopped at the first txid match (link 0), tested the conf
+        // against 0x10->0x11, failed to bind, and `break` guaranteed link 1
+        // was never reached — the scar could never clear and, because a scar
+        // blocks compression (§1.5), the wallet wedged.
+        //
+        // MUTATION-TESTED: restoring the unconditional `break` after the
+        // binding check makes exactly THIS test fail (the two asserts on
+        // link 1 / the return value), and no other.
+        let tx = [0xCC; 32];
+        let chain = build_two_link_chain(tx, tx); // SAME txid on both legs
+        let conf = binding_conf_value(&[0x11; 32], &[0x12; 32]); // binds the REDEEM leg
+
+        let updated = apply_conf_to_link_by_txid_bytes(&chain, &tx, &conf)
+            .expect("a conf that binds the second leg MUST still be spliced");
+        assert!(link_has_conf(&updated, 1),
+                "the conf MUST land on link 1 — the leg whose transition it was signed over");
+        assert!(!link_has_conf(&updated, 0),
+                "link 0 MUST stay untouched: the conf does not bind its transition");
+    }
+
+    #[test]
+    fn a_self_send_pair_still_refuses_a_conf_that_binds_neither_leg() {
+        // The widened scan must not become permissive: a conf signed over a
+        // transition neither leg has is refused on BOTH, exactly as before.
+        // RULE 5 — the splice is bookkeeping, but it must not weaken the
+        // binding gate Core independently re-checks (`verify_fact_link`).
+        let tx = [0xCC; 32];
+        let chain = build_two_link_chain(tx, tx);
+        let conf = binding_conf_value(&[0x77; 32], &[0x88; 32]); // binds nothing here
+        let result = apply_conf_to_link_by_txid_bytes(&chain, &tx, &conf);
+        assert!(result.is_none(),
+                "a non-binding conf MUST NOT be spliced into either leg");
     }
 
     #[test]
@@ -3236,5 +4219,376 @@ mod tests {
         assert_eq!(bytes.len(), 32);
         assert_eq!(bytes[0], 0);
         assert_eq!(bytes[31], 31);
+    }
+
+    // ── §10.0 FOB fee-claim: attestation response parsing ─────────────
+
+    /// Round-trip a full attestation through the wire shape the Nabla
+    /// handler emits (`{"status": "OK", "attestation": {...}}` body after
+    /// envelope unwrap). Fails if the parser and the server-side struct
+    /// drift on any field name.
+    #[test]
+    fn fob_claim_attestation_response_ok_roundtrips() {
+        let att = axiom_core_logic::types::FobClaimAttestation {
+            pool: axiom_core_logic::types::FOB_CLAIM_POOL_BOUNDED_FEE,
+            validator_id: [7u8; 32],
+            is_dev: true,
+            amount: 123_456,
+            linked_wallet_id: "dev@axiom.internal/abc123def0-P".to_string(),
+            claim_tick: 42,
+            epoch: 0,
+            nabla_node_pk: [1u8; 32],
+            nabla_signature: vec![2u8; 64],
+            nbc_issuer_pk: vec![3u8; 32],
+            nbc_signature: vec![4u8; 64],
+            nbc_commitment: vec![5u8; 32],
+        };
+        let mut att_buf = Vec::new();
+        ciborium::into_writer(&att, &mut att_buf).unwrap();
+        let att_val: Value = ciborium::from_reader(att_buf.as_slice()).unwrap();
+        let body = Value::Map(vec![
+            (Value::Text("status".into()), Value::Text("OK".into())),
+            (Value::Text("attestation".into()), att_val),
+        ]);
+        let parsed = parse_fob_claim_attestation_response(&body).expect("OK body must parse");
+        assert_eq!(parsed.validator_id, [7u8; 32]);
+        assert!(parsed.is_dev);
+        assert_eq!(parsed.amount, 123_456);
+        assert_eq!(parsed.linked_wallet_id, "dev@axiom.internal/abc123def0-P");
+        assert_eq!(parsed.claim_tick, 42);
+    }
+
+    /// A refusal status must surface as an error carrying the status token
+    /// (legible errors, §2) — and NEVER parse into an attestation.
+    #[test]
+    fn fob_claim_attestation_response_refusals_error() {
+        for status in ["NO_POOL", "NOT_LINKED", "NOT_AUTHORITATIVE"] {
+            let body = Value::Map(vec![
+                (Value::Text("status".into()), Value::Text(status.into())),
+                (Value::Text("attestation".into()), Value::Null),
+            ]);
+            let err = parse_fob_claim_attestation_response(&body)
+                .expect_err("refusal must not parse");
+            assert!(err.message.contains(status), "error must carry {status}: {}", err.message);
+        }
+    }
+
+    /// "OK" with a null/missing attestation is a malformed server reply,
+    /// not a success — the parser must refuse it rather than fabricate.
+    #[test]
+    fn fob_claim_attestation_response_ok_without_attestation_errors() {
+        let null_att = Value::Map(vec![
+            (Value::Text("status".into()), Value::Text("OK".into())),
+            (Value::Text("attestation".into()), Value::Null),
+        ]);
+        assert!(parse_fob_claim_attestation_response(&null_att).is_err());
+        let missing = Value::Map(vec![
+            (Value::Text("status".into()), Value::Text("OK".into())),
+        ]);
+        assert!(parse_fob_claim_attestation_response(&missing).is_err());
+    }
+
+    // ── known_peers ingest (client learns Nabla addresses from responses) ──
+
+    fn cbor_nabla_addr_v4(ip: [u8; 4], port: u16) -> Value {
+        Value::Map(vec![(
+            Value::Text("V4".into()),
+            Value::Map(vec![
+                (
+                    Value::Text("ip".into()),
+                    Value::Array(ip.iter().map(|b| Value::from(*b)).collect()),
+                ),
+                (Value::Text("port".into()), Value::from(port)),
+            ]),
+        )])
+    }
+
+    #[test]
+    fn nabla_address_v4_and_v6_decode_to_host_port() {
+        // Shape confirmed against scripts/pmc.py::_nabla_address_to_str +
+        // the real ciborium encoding of NablaAddress (externally-tagged).
+        assert_eq!(
+            nabla_address_to_host_port(&cbor_nabla_addr_v4([10, 0, 0, 5], 7300)),
+            Some("10.0.0.5:7300".to_string())
+        );
+        let v6 = Value::Map(vec![(
+            Value::Text("V6".into()),
+            Value::Map(vec![
+                (
+                    Value::Text("ip".into()),
+                    Value::Array((0..16u8).map(|_| Value::from(0u8)).collect()),
+                ),
+                (Value::Text("port".into()), Value::from(7300u16)),
+            ]),
+        )]);
+        assert_eq!(
+            nabla_address_to_host_port(&v6),
+            Some("[0:0:0:0:0:0:0:0]:7300".to_string())
+        );
+        // Garbage shapes decode to None, never panic.
+        assert_eq!(nabla_address_to_host_port(&Value::Text("nope".into())), None);
+    }
+
+    #[test]
+    fn ingest_known_peers_teaches_the_picker_new_addresses() {
+        use std::path::PathBuf;
+        let picker = crate::nabla_picker::NablaPicker::new_from_addrs(
+            vec!["seed:7300".to_string()],
+            PathBuf::from("/tmp/nabla_picker_ingest_test_unused"),
+        );
+        // A RegisterAck (externally-tagged) carrying two known_peers — one of
+        // them a node that moved to a new address the client wasn't seeded with.
+        let peer = |ip: [u8; 4], port: u16| {
+            Value::Map(vec![
+                (Value::Text("node_id".into()), Value::Array(vec![])),
+                (Value::Text("address".into()), cbor_nabla_addr_v4(ip, port)),
+                (Value::Text("last_seen_tick".into()), Value::from(1u16)),
+            ])
+        };
+        let ack = Value::Map(vec![(
+            Value::Text("RegistrationAck".into()),
+            Value::Map(vec![(
+                Value::Text("known_peers".into()),
+                Value::Array(vec![peer([192, 168, 1, 9], 7300), peer([203, 0, 113, 7], 7305)]),
+            )]),
+        )]);
+
+        ingest_known_peers(&picker, &ack);
+        let snap = picker.alive_snapshot();
+        assert!(snap.iter().any(|a| a == "192.168.1.9:7300"), "learned peer 1; got {snap:?}");
+        assert!(snap.iter().any(|a| a == "203.0.113.7:7305"), "learned peer 2 (moved node); got {snap:?}");
+        // Idempotent — a second ingest of the same peers doesn't duplicate.
+        ingest_known_peers(&picker, &ack);
+        assert_eq!(
+            picker.alive_snapshot().iter().filter(|a| *a == "192.168.1.9:7300").count(),
+            1
+        );
+    }
+
+    // ── KI#121: the walk re-picks after a redirect ─────────────────────────
+    fn s(v: &[&str]) -> Vec<String> { v.iter().map(|x| x.to_string()).collect() }
+
+    /// The rule: a fresh pick taken after the redirect extends the queue with
+    /// (1) addresses the walk has never seen, first, then (2) a second pass
+    /// over the ones already asked — never duplicating what is still waiting.
+    /// Mutation: dropping the `!waiting.contains` guard duplicates `c`; dropping
+    /// the second loop loses the second pass (`a`, `b`) and the KI's fix.
+    #[test]
+    fn extend_walk_after_redirect_queues_new_addresses_then_a_second_pass() {
+        let mut queue = s(&["a", "b", "c"]);
+        // `a` and `b` were asked (both redirected); `c` is still waiting.
+        let added = extend_walk_after_redirect(&mut queue, 2, s(&["c", "d", "b", "a", "e"]));
+        assert_eq!(added, 4, "d, e (new) + b, a (second pass); c is already waiting");
+        // Within each group the fresh pick's (shuffled) order is kept: d,e then b,a.
+        assert_eq!(queue, s(&["a", "b", "c", "d", "e", "b", "a"]));
+        // Order matters: the never-asked addresses are tried before the retry.
+        assert!(queue[3..5].iter().all(|x| x == "d" || x == "e"));
+    }
+
+    /// A fresh pick with nothing new and every asked node already re-queued
+    /// appends nothing — the extension cannot grow a queue without bound.
+    #[test]
+    fn extend_walk_after_redirect_is_idempotent_and_clamps_the_index() {
+        let mut queue = s(&["a", "b"]);
+        assert_eq!(extend_walk_after_redirect(&mut queue, 2, s(&["a", "b"])), 2);
+        assert_eq!(queue, s(&["a", "b", "a", "b"]));
+        // Second call at the same position: a and b are now WAITING → nothing.
+        assert_eq!(extend_walk_after_redirect(&mut queue, 2, s(&["a", "b"])), 0);
+        assert_eq!(queue.len(), 4);
+        // An out-of-range index is clamped, not a panic (walk exhausted).
+        let mut q = s(&["a"]);
+        assert_eq!(extend_walk_after_redirect(&mut q, 99, s(&["a", "z"])), 2);
+        assert_eq!(q, s(&["a", "z", "a"]));
+    }
+
+    #[test]
+    fn ingest_known_peers_tolerates_missing_or_malformed_field() {
+        use std::path::PathBuf;
+        let picker = crate::nabla_picker::NablaPicker::new_from_addrs(
+            vec!["seed:7300".to_string()],
+            PathBuf::from("/tmp/nabla_picker_ingest_test_unused2"),
+        );
+        // A reject with no known_peers at all — must be a no-op, not a panic.
+        let rej = Value::Map(vec![(
+            Value::Text("RegisterRejected".into()),
+            Value::Map(vec![(Value::Text("reason".into()), Value::Text("invalid".into()))]),
+        )]);
+        ingest_known_peers(&picker, &rej);
+        assert_eq!(picker.alive_snapshot(), vec!["seed:7300".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod chaos_gate_tests {
+    use super::chaos_should_force_fail;
+
+    /// KI#184 — the first attempt fails (that is the point); the sweep's retry
+    /// does not, so a transition can never become permanently unregisterable.
+    #[test]
+    fn the_chaos_fails_the_first_attempt_only() {
+        assert!(chaos_should_force_fail(false, true), "first attempt on a picked transition fails");
+        assert!(!chaos_should_force_fail(true, true), "a retry of a picked transition is let through");
+        assert!(!chaos_should_force_fail(false, false), "an unpicked transition is untouched");
+        assert!(!chaos_should_force_fail(true, false));
+    }
+
+    /// The owner 2026-09-17 — the opt-out exists so YPX-001 §1.5.1a inheritance can
+    /// be tested at all (it needs TWO unresolved links at once, and the sweep
+    /// resolves the first before the second exists). It must be OFF unless the
+    /// env var says otherwise, and it must NEVER change the unpicked case.
+    #[test]
+    fn the_retry_exemption_is_opt_out_and_defaults_to_on() {
+        // Default: KI#184's protection holds — this is the guarantee that
+        // matters, because losing it wedges wallets permanently.
+        std::env::remove_var("AXIOM_CHAOS_NABLA_REGISTER_FAIL_RETRIES");
+        assert!(!chaos_should_force_fail(true, true),
+                "with the switch unset a retry MUST be let through (KI#184)");
+
+        // ⚠ THE OPT-IN ONLY EXISTS UNDER THE `chaos` FEATURE, and that is a
+        // property worth pinning rather than working around: a release build
+        // cannot be talked into holding a link unresolved by setting an env
+        // var, because the branch is not compiled. Preflight runs this suite
+        // WITHOUT the feature, which is exactly where the switch must be inert.
+        std::env::set_var("AXIOM_CHAOS_NABLA_REGISTER_FAIL_RETRIES", "1");
+        #[cfg(not(feature = "chaos"))]
+        assert!(!chaos_should_force_fail(true, true),
+                "without the chaos feature the env var MUST do nothing");
+        #[cfg(feature = "chaos")]
+        {
+            assert!(chaos_should_force_fail(true, true),
+                    "opted in, a retry of a PICKED transition fails");
+            // ...but an UNPICKED transition is still untouched: the switch
+            // widens WHICH ATTEMPTS fail, never WHICH TRANSITIONS are chosen.
+            assert!(!chaos_should_force_fail(true, false),
+                    "the switch must not touch transitions the roll did not pick");
+            assert!(!chaos_should_force_fail(false, false));
+
+            // Any value other than "1" is off — no accidental truthiness.
+            std::env::set_var("AXIOM_CHAOS_NABLA_REGISTER_FAIL_RETRIES", "0");
+            assert!(!chaos_should_force_fail(true, true), "\"0\" must not enable it");
+        }
+        std::env::remove_var("AXIOM_CHAOS_NABLA_REGISTER_FAIL_RETRIES");
+    }
+}
+
+#[cfg(test)]
+mod wave5_sweep_tests {
+    // ── ForkSettlement wave 5: the native inherited-scar sweep ──
+
+    fn wave5_wallet(tag: &str, inherited: Vec<[u8; 32]>) -> crate::Wallet<crate::FsStorage, crate::DesktopPlatform> {
+        let base = std::env::temp_dir().join(format!("axm-wave5-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut w = crate::Wallet::create(
+            "w", "w@axiom.internal", "k", &base.to_string_lossy(),
+            crate::FsStorage::new(), crate::DesktopPlatform,
+        ).unwrap();
+        let link = axiom_core_logic::types::FactLink {
+            tx_id: [7; 32], previous_state_id: [0; 32], new_state_id: [2; 32], amount: 100, required_k: 3,
+            tick: 0, witnesses: Vec::new(), nabla_confirmation: None, burn_proof: None,
+            burn_target_tx_id: None, sender_anchor: None, is_dev_class: false, recall_proof: None,
+            out_of_order_confirmation: None, inherited_scar_txids: inherited,
+            inherited_scar_resolutions: Vec::new(), receiver_witness: None,
+        };
+        let mut b = Vec::new();
+        ciborium::into_writer(&axiom_core_logic::types::FactChain { checkpoint: None, links: vec![link] }, &mut b).unwrap();
+        w.set_fact_chain(Some(b)).unwrap();
+        w
+    }
+
+    /// Test 20 — the sweep reports SETTLING with the MIN remaining over the
+    /// nodes asked, splices only when every answer is SETTLED (R21 §9k: ≥ 2,
+    /// all agree), and a lone settled answer among settling ones never clears.
+    /// The picker shuffles, so repeat. Mutations: first settled wins → red
+    /// (every round); use the first answer only → red.
+    #[test]
+    fn resolve_inherited_scars_reports_settling_min_remaining() {
+        use crate::redeem::txid_mock::*;
+        use axiom_sdk_core::inherited_sweep::SweepDecision;
+        let (p, e, t) = origin(5);
+        for round in 0..10 {
+            // Real class, floor 200 s: remaining 100 / 10 / 60.
+            let mock = AttMock::new(vec![
+                ("n1:1", Some(att(t, &p, e, 1_000, 1_100))),
+                ("n2:2", Some(att(t, &p, e, 1_000, 1_190))),
+                ("n3:3", Some(att(t, &p, e, 1_000, 1_140))),
+            ]);
+            let mut w = wave5_wallet(&format!("settling{round}"), vec![t]);
+            let out = super::resolve_inherited_scars_via(&mut w, &mock, &picker(&["n1:1", "n2:2", "n3:3"]), accept_all, false);
+            assert_eq!(out, super::SweepOutcome { applied: 0, decision: SweepDecision::Settling { retry_after_secs: 10, pending: 1 } });
+            assert_eq!(w.count_inherited_scars(), 1);
+
+            // R21 (§9k): ONE node of three SETTLED is not settled — the wait
+            // stands (min remaining of the others: 200 − 120 = 80), nothing spliced.
+            let mock = AttMock::new(vec![
+                ("n1:1", Some(att(t, &p, e, 1_000, 1_100))),
+                ("n2:2", Some(att(t, &p, e, 1_000, 1_250))),
+                ("n3:3", Some(att(t, &p, e, 1_000, 1_120))),
+            ]);
+            let out = super::resolve_inherited_scars_via(&mut w, &mock, &picker(&["n1:1", "n2:2", "n3:3"]), accept_all, false);
+            assert_eq!(out, super::SweepOutcome { applied: 0, decision: SweepDecision::Settling { retry_after_secs: 80, pending: 1 } });
+            assert_eq!(w.count_inherited_scars(), 1, "a lone settled answer never clears");
+
+            // All three SETTLED (agree) → spliced, persisted, Proceed.
+            let mock = AttMock::new(vec![
+                ("n1:1", Some(att(t, &p, e, 1_000, 1_200))),
+                ("n2:2", Some(att(t, &p, e, 1_000, 1_250))),
+                ("n3:3", Some(att(t, &p, e, 1_000, 1_220))),
+            ]);
+            let out = super::resolve_inherited_scars_via(&mut w, &mock, &picker(&["n1:1", "n2:2", "n3:3"]), accept_all, false);
+            assert_eq!(out, super::SweepOutcome { applied: 1, decision: SweepDecision::Proceed });
+            assert_eq!(w.count_inherited_scars(), 0, "the settled resolution cleared the inherited origin");
+        }
+
+        // No answer verifies (verifier refuses) → no Nabla-signed "now" to bound
+        // the §9m wait against → Proceed, nothing spliced. (The bounded wait on
+        // a VERIFIED unvouched answer: `send::tests::inherited_gate_waits_*`.)
+        let mut w2 = wave5_wallet("unvouched", vec![t]);
+        let mock = AttMock::new(vec![("n1:1", Some(att(t, &p, e, 1_000, 1_100)))]);
+        let out = super::resolve_inherited_scars_via(&mut w2, &mock, &picker(&["n1:1"]), |_| false, false);
+        assert_eq!(out, super::SweepOutcome { applied: 0, decision: SweepDecision::Proceed });
+        // No inherited origin → NO Nabla IO at all.
+        let mut w3 = wave5_wallet("none", vec![]);
+        let mock = AttMock::new(vec![("n1:1", None)]);
+        let _ = super::resolve_inherited_scars_via(&mut w3, &mock, &picker(&["n1:1"]), accept_all, false);
+        assert_eq!(mock.calls(), 0, "a chain with no inherited txid must not query Nabla");
+    }
+}
+
+#[cfg(test)]
+mod ki232_declared_anchor {
+    use super::declared_for_register;
+    use axiom_sdk_core::wallet::DeclaredAnchor;
+
+    fn a(balance: u64) -> DeclaredAnchor {
+        DeclaredAnchor { balance, hibernation_until: balance + 1, wall_clock_lock: balance + 2, emission_claimed_epoch: balance + 3, stake_floor_until: balance + 4, wallet_format: axiom_core_logic::types::WalletFormat::CURRENT }
+    }
+
+    /// A late retry of #1 after #2 was sent: the wallet now holds #2's balance;
+    /// the register must still declare #1's, or Nabla cannot recompute #1's
+    /// produced state and never admits it as a producer (live ypx001 [5]).
+    #[test]
+    fn late_retry_declares_the_stored_anchor_not_the_current_state() {
+        assert_eq!(declared_for_register(Some(a(1_000)), a(500)), a(1_000));
+    }
+
+    #[test]
+    fn on_time_register_declares_the_current_state() {
+        assert_eq!(declared_for_register(None, a(500)), a(500));
+    }
+}
+
+/// `adversary_pinned_door` — the ONE read of the door pin. MUTATION (run 2026-09-30): make it
+/// return `None` unconditionally ⇒ RED here.
+#[cfg(all(test, feature = "adversary-sim"))]
+mod adversary_door_pin_tests {
+    #[test]
+    fn door_pin_reads_the_env_trimmed_and_blank_is_off() {
+        let k = "AXIOM_ADVERSARY_REGISTER_DOOR";
+        std::env::set_var(k, "  127.0.0.1:7301 ");
+        assert_eq!(super::adversary_pinned_door().as_deref(), Some("127.0.0.1:7301"));
+        std::env::set_var(k, "   ");
+        assert_eq!(super::adversary_pinned_door(), None, "blank = not pinned");
+        std::env::remove_var(k);
+        assert_eq!(super::adversary_pinned_door(), None);
     }
 }

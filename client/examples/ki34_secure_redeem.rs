@@ -109,12 +109,25 @@ fn main() {
         set_nabla_selection_mode(mode);
         let before = attacker_hits.load(Ordering::SeqCst);
         // The exact call the deployed redeem path makes at its §4.6 step.
-        let result = verify_cheque(&transport, &env_addrs, &sender_pk, txid_hex, 0, Some(&hint));
+        // KI#150: the claim registers under the claimant's class — a throwaway
+        // Standard-tier address here (the wallet-state query misses anyway).
+        // KI#205 (YPX-022 §2.1.2a): the claim is SIGNED by the claimant's key
+        // over its address, so the throwaway needs a real key pair.
+        let claimant_sk = ed25519_dalek::SigningKey::from_bytes(&[0x7Bu8; 32]);
+        let claimant_pk = claimant_sk.verifying_key().to_bytes();
+        let claimant_addr = axiom_core_logic::wallet_id::generate_wallet_id(
+            "ki34@axiom.internal", "3", &claimant_pk).expect("claimant id");
+        let claimant = axiom_sdk_core::redeem::ChequeClaimant {
+            private_key: &claimant_sk.to_bytes(),
+            public_key: &claimant_pk,
+            wallet_address: &claimant_addr,
+        };
+        let result = verify_cheque(&transport, &env_addrs, &sender_pk, txid_hex, &claimant, 0, Some(&hint));
         thread::sleep(Duration::from_millis(80));
         let hit = attacker_hits.load(Ordering::SeqCst) - before;
 
-        let status = result.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-        let reason = result.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        let status = result.status;
+        let reason = result.reason.as_str();
         // "reached the env" = the consultation actually contacted real nodes
         // (not the all-unreachable short-circuit).
         let reached_env = reason != "all Nabla nodes unreachable" && reason != "no Nabla nodes";

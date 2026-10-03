@@ -58,9 +58,35 @@ pub use send::{SendConfig, SendMachine, SendOutcome, SendValidator};
 /// The register builder now DECODES the canonical receipt (faithful
 /// receipts, 2026-07-07) — `Value::Bytes(vec![1,2,3])` fixtures fail
 /// loudly by design, so tests ship a real (zeroed) Receipt instead.
+/// ForkSettlement wave 5 test helper — a `{ "QueryTxidResponse": {...} }`
+/// envelope carrying `att`, exactly as Nabla emits it.
+#[cfg(test)]
+pub(crate) fn test_query_txid_response(att: &axiom_core_logic::types::NablaTxidAttestation) -> alloc::vec::Vec<u8> {
+    use ciborium::Value;
+    let resp = axiom_core_logic::wire_client::QueryTxidResponse {
+        txid: att.txid, status: att.status.clone(), registered_by: alloc::vec::Vec::new(),
+        nabla_node_pk: att.nabla_node_pk.to_vec(), nabla_signature: att.nabla_signature.clone(),
+        nabla_tick: att.nabla_tick, origin: att.origin.clone(),
+        sender_registered_at_tick: att.sender_registered_at_tick,
+        txid_service: "hashmap".into(), nbc_issuer_pk: alloc::vec::Vec::new(),
+        nbc_signature: alloc::vec::Vec::new(), nbc_commitment: alloc::vec::Vec::new(),
+        // R53 — the attestation's OWN signed reading, carried verbatim.
+        oods_size: att.oods_size, oods_healthy: att.oods_healthy,
+        origin_status: att.origin_status, // §9p — signed, verbatim
+        claim_status: "UNCLAIMED".into(), completion_tick: None,
+    };
+    let mut body = alloc::vec::Vec::new();
+    ciborium::into_writer(&resp, &mut body).unwrap();
+    let body_v: Value = ciborium::from_reader(body.as_slice()).unwrap();
+    let mut out = alloc::vec::Vec::new();
+    ciborium::into_writer(&Value::Map(alloc::vec![(Value::Text("QueryTxidResponse".into()), body_v)]), &mut out).unwrap();
+    out
+}
+
 #[cfg(test)]
 pub(crate) fn test_receipt_cbor() -> alloc::vec::Vec<u8> {
     let r = axiom_core_logic::types::Receipt {
+        sender_state: None,
         txid: [0xAB; 32],
         state_hash: [0u8; 32],
         produced_state_id: [0xAB; 32],
@@ -78,6 +104,7 @@ pub(crate) fn test_receipt_cbor() -> alloc::vec::Vec<u8> {
         fee_breakdown: alloc::vec::Vec::new(),
         is_dev_class: false,
         oods_flag: None,
+        confidence_index: None,
     };
     let mut v = alloc::vec::Vec::new();
     ciborium::into_writer(&r, &mut v).expect("test receipt encodes");

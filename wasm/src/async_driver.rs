@@ -6,11 +6,13 @@
 //! Two entry points, matching desktop:
 //!
 //! - [`run_async`] — network-only Machines (`NablaQueryTxidMachine`).
-//!   Fulfils `NablaHttp` + `Now` only.
+//!   Fulfils `NablaTcp` + `Now` only.
 //! - [`run_async_full`] — action Machines (Send/Redeem). Adds storage,
 //!   sleep, random, `NablaTcp`, `DeliverToValidator`, and `RunCl5`.
-//!   `RunCl1` is wired in P5 (the SendMachine cutover); until then it
-//!   surfaces a clear error so drift is loud, not silent.
+//!   `RunCl1` is served by the WASM machines' driver; a request the driver
+//!   cannot serve surfaces a clear error so drift is loud, not silent
+//!   (the "P5 SendMachine cutover" this line once awaited was reverted; the
+//!   machines in use are the 2026-06 generation — CLAUDE.md Machine sections).
 //!
 //! All off-device IO funnels through [`JsAsyncTransport`], which the JS
 //! side backs with TOT (`/intake` for deliver, `/nabla/<n>` tunnel for
@@ -44,11 +46,9 @@ where
     let mut input: Option<IoResult> = None;
     loop {
         match machine.step(input.take()) {
-            StepResult::Yield(IoRequest::NablaHttp { address, method, path, body }) => {
-                let resp = transport
-                    .http_request(&address, method.as_str(), &path, &body)
-                    .await;
-                input = Some(IoResult::NablaHttp(resp));
+            // TOT `/nabla/<n>` WS↔TCP tunnel — Nabla refuses functional HTTP.
+            StepResult::Yield(IoRequest::NablaTcp { address, payload }) => {
+                input = Some(IoResult::NablaTcp(transport.nabla_tcp(&address, &payload).await));
             }
             StepResult::Yield(IoRequest::Now) => {
                 input = Some(IoResult::Now(platform.now_unix_secs()));
@@ -117,9 +117,6 @@ async fn fulfill<S: Storage>(
     platform: &WebPlatform,
 ) -> SdkResult<IoResult> {
     Ok(match req {
-        IoRequest::NablaHttp { address, method, path, body } => {
-            IoResult::NablaHttp(transport.http_request(&address, method.as_str(), &path, &body).await)
-        }
         // TOT `/nabla/<n>` WS↔TCP tunnel — the browser speaks the same
         // CBOR WireMessage native clients send over raw TCP.
         IoRequest::NablaTcp { address, payload } => {
@@ -158,7 +155,12 @@ async fn fulfill<S: Storage>(
             current_balance,
             wallet_seq,
             current_hibernation,
+            current_wall_clock_lock,
+            current_emission_claimed_epoch,
+            current_stake_floor_until,
+            current_wallet_format,
             state_id,
+            prev_receipts,
             cheque_claim_proof_cbor,
             txid_attestation_cbor,
             oods_attestation_cbor,
@@ -166,7 +168,10 @@ async fn fulfill<S: Storage>(
         } => {
             let now = platform.now_unix_secs();
             // Prefer the JS-side worker (keeps the UI thread free); fall back
-            // to in-process AVM if the transport exposes no `cl5`.
+            // to in-process AVM if the transport exposes no `cl5`. The worker
+            // returns the WHOLE run (`Cl5Run`: proof + the PublicInputs it ran
+            // + Core's PublicOutputs) — the redeem machine builds its Nabla
+            // leg from it (Fork Settlement W7e-a).
             let res = match transport
                 .run_cl5(
                     &receiver_pk,
@@ -180,19 +185,30 @@ async fn fulfill<S: Storage>(
                     now,
                     current_hibernation,
                     oods_attestation_cbor.as_deref(),
+                    current_wall_clock_lock,
+                    current_emission_claimed_epoch,
+                    current_stake_floor_until,
+                    current_wallet_format,
+                    &prev_receipts,
                 )
                 .await
             {
-                Ok(Some(proof)) => Ok(proof),
-                // No worker, OR the worker errored/timed out → run in-process.
-                // The offload is purely best-effort; it must never fail the op.
-                _ => avm::run_cl5(
+                Ok(Some(run)) => Ok(run),
+                // No worker, a stale worker (reply not a run), OR the worker
+                // errored/timed out → run in-process. The offload is purely
+                // best-effort; it must never fail the op.
+                _ => avm::run_cl5_full(
                     &receiver_pk,
                     &cheque_bundle_cbor,
                     current_balance,
                     wallet_seq,
                     current_hibernation,
+                    current_wall_clock_lock,
+                    current_emission_claimed_epoch,
+                    current_stake_floor_until,
+                    current_wallet_format,
                     state_id,
+                    prev_receipts,
                     cheque_claim_proof_cbor.as_deref(),
                     txid_attestation_cbor.as_deref(),
                     oods_attestation_cbor.as_deref(),
@@ -203,42 +219,45 @@ async fn fulfill<S: Storage>(
             IoResult::Cl5Done(res)
         }
         IoRequest::RunCl1 {
-            tx_json,
-            current_state_json,
-            prev_receipts_json,
-            fact_chain_json,
+            transaction,
+            current_state,
+            prev_receipts_cbor,
+            fact_chain_cbor,
+            fact_certificates,
             client_private_key,
         } => {
             let now = platform.now_unix_secs();
-            // `*_json` for prev_receipts / fact_chain are actually CBOR
-            // bytes (raw byte-strings would corrupt through JSON) — mirrors
-            // the desktop driver. The Machine sends a single prev-receipt
-            // blob (or None) today.
+            // KI#242 — the Core types; the worker receives them as CBOR
+            // (`cl1_worker_inputs_to_cbor`). prev_receipts / fact_chain are
+            // the wallet's stored CBOR blobs — mirrors the desktop driver. The
+            // Machine sends a single prev-receipt blob (or None) today.
             // Prefer the JS-side worker (no UI freeze); fall back to
             // in-process AVM if the transport exposes no `cl1`.
             let res = match transport
                 .run_cl1(
-                    &tx_json,
-                    &current_state_json,
-                    prev_receipts_json.as_deref(),
-                    fact_chain_json.as_deref(),
+                    &transaction,
+                    current_state.as_ref(),
+                    prev_receipts_cbor.as_deref(),
+                    fact_chain_cbor.as_deref(),
                     &client_private_key,
                     now,
+                    &fact_certificates,
                 )
                 .await
             {
                 Ok(Some(proof)) => Ok(proof),
                 // No worker, OR the worker errored/timed out → run in-process.
                 _ => {
-                    let prev: Vec<&[u8]> = prev_receipts_json
+                    let prev: Vec<&[u8]> = prev_receipts_cbor
                         .as_deref()
                         .map(|b| vec![b])
                         .unwrap_or_default();
                     avm::run_cl1(
-                        &tx_json,
-                        &current_state_json,
+                        &transaction,
+                        current_state.as_ref(),
                         &prev,
-                        fact_chain_json.as_deref(),
+                        fact_chain_cbor.as_deref(),
+                        &fact_certificates,
                         &client_private_key,
                         now,
                     )

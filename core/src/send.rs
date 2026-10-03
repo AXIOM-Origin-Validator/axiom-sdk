@@ -12,73 +12,78 @@ use alloc::vec::Vec;
 use crate::constants::sabr_overlap;
 use crate::errors::SdkResult;
 
-/// Derive the owner auth hash (Ed25519 verify key) from the wallet's private key.
+/// Derive the wallet's `auth_hash` (an Ed25519 verify key) from its private key.
 ///
 /// Algorithm: `seed = SHA3-256("AXIOM_OWNER_KEY" || private_key)`,
 /// then return `Ed25519_verify_key(SigningKey(seed))`.
 ///
-/// Must match Core's `derive_owner_pubkey()`.
+/// This is the value `fund_genesis_full` / `set_auth_hash` store into
+/// `WalletState.auth_hash` on the validator. Since 2026-09-25 (KI#108) Core
+/// verifies NOTHING against it: the `owner_proof` signature it keyed — the
+/// former `compute_owner_proof` here — was deleted because a key derived from
+/// the wallet private key proves nothing `client_sig` does not (it was never
+/// stolen-key protection). The column is kept only because it is Lambda
+/// storage; this producer stays with it.
 pub fn derive_owner_auth_hash(private_key: &[u8]) -> SdkResult<Vec<u8>> {
-    let signing_key = derive_owner_signing_key(private_key);
-    let verify_key = signing_key.verifying_key();
-    Ok(verify_key.to_bytes().to_vec())
+    // KI#55: the `AXIOM_OWNER_KEY` preimage has ONE builder
+    // (`wallet::owner_key_signing_key`); this site used to assemble it by hand.
+    let signing_key = crate::wallet::owner_key_signing_key(private_key);
+    Ok(signing_key.verifying_key().to_bytes().to_vec())
 }
 
-/// Derive the Ed25519 owner signing key: `SigningKey(SHA3-256("AXIOM_OWNER_KEY" || private_key))`.
-///
-/// The single owner of the derivation — both `derive_owner_auth_hash`
-/// (PK only) and `compute_owner_proof` (sign) go through here so the
-/// seed construction can't drift between the two.
-fn derive_owner_signing_key(private_key: &[u8]) -> ed25519_dalek::SigningKey {
-    use tiny_keccak::{Hasher, Sha3};
-    let mut sha3 = Sha3::v256();
-    sha3.update(b"AXIOM_OWNER_KEY");
-    sha3.update(private_key);
-    let mut seed = [0u8; 32];
-    sha3.finalize(&mut seed);
-    ed25519_dalek::SigningKey::from_bytes(&seed)
-}
-
-/// Compute the owner proof signature for a transaction.
-///
-/// Algorithm:
-/// 1. `seed = SHA3-256("AXIOM_OWNER_KEY" || private_key)`
-/// 2. `owner_msg = BLAKE3("AXIOM_OWNER_SIG" || signing_message)`
-/// 3. `return Ed25519_sign(SigningKey(seed), owner_msg)` (64 bytes)
-///
-/// Must match Core's `sign_owner_proof()`.
-pub fn compute_owner_proof(private_key: &[u8], signing_message: &[u8]) -> SdkResult<Vec<u8>> {
-    use ed25519_dalek::Signer;
-
-    // Step 1: derive owner signing key
-    let signing_key = derive_owner_signing_key(private_key);
-
-    // Step 2: compute owner message
-    let owner_msg = blake3::hash(&[b"AXIOM_OWNER_SIG", signing_message].concat());
-
-    // Step 3: sign
-    let sig = signing_key.sign(owner_msg.as_bytes());
-    Ok(sig.to_bytes().to_vec())
-}
-
-/// Build the signing message for a transaction.
-///
-/// Layout (byte-exact, must match soak_test_v2.py lines 653-666):
+/// THE client signing message (YP §26.17) — Core's OWN builder
+/// (`validation::compute_signing_message_public`) over a `Transaction` carrying
+/// exactly the signed fields:
 /// ```text
-/// consumed_state_id (32 bytes)
-/// || wallet_seq (u64 LE)
-/// || sender_wallet_id (UTF-8)
-/// || receiver_wallet_id (UTF-8)
-/// || amount (u64 LE)
-/// || reference (UTF-8)
-/// || nonce (u64 LE)
-/// || epoch (u64 LE)
-/// || burn_target_tx_id (32 zero bytes)
-/// || "AXIOM/2.11"
-/// [if is_heal: || "AXIOM_HEAL_BIND" || 0x01]
+/// consumed_state_id (32) ‖ wallet_seq (u64 LE) ‖ sender_wallet_id ‖ receiver_wallet_id
+/// ‖ amount (u64 LE) ‖ reference ‖ nonce (u64 LE) ‖ epoch (u64 LE)
+/// ‖ burn_target_tx_id (32, zeros when none) ‖ "AXIOM/2.11" [‖ <KIND>_BIND ‖ 0x01]
 /// ```
+///
+/// ⚠ KI#55 (2026-10-02): the SDK used to ASSEMBLE these bytes itself —
+/// `build_burn_signing_message` + `build_signing_message_full` +
+/// `append_hal_signing_bind` here, plus an inline copy of five `*_BIND` tags in
+/// `sdk/client/src/heal.rs::do_clara_heal` — a third and fourth implementation of
+/// the bytes Core verifies, coupled only by a byte-equality test (Pattern 1, the
+/// five-time recurrence class). The premise "until Core's builder is no_std-callable
+/// from the SDK" was stale: sdk-core already depends on axiom-core-logic (no_std).
+/// Every signer now calls this, so the message cannot drift from Core's by
+/// construction; `tests/signing_message_byte_equality.rs` pins it to KNOWN-ANSWER
+/// vectors computed in Python from the layout (independent of Core). Byte-identical:
+/// the old builders were measured equal to the same KATs before they were deleted.
+pub fn signing_message(
+    consumed_state_id: &[u8; 32],
+    wallet_seq: u64,
+    sender_wallet_id: &str,
+    receiver_wallet_id: &str,
+    amount: u64,
+    reference: &str,
+    nonce: u64,
+    epoch: u64,
+    burn_target_tx_id: Option<[u8; 32]>,
+    kind: axiom_core_logic::types::TxKind,
+) -> Vec<u8> {
+    let tx = axiom_core_logic::types::Transaction {
+        consumed_state_id: *consumed_state_id,
+        wallet_seq,
+        sender_wallet_id: alloc::string::String::from(sender_wallet_id),
+        receiver_wallet_id: alloc::string::String::from(receiver_wallet_id),
+        amount,
+        reference: alloc::string::String::from(reference),
+        nonce,
+        epoch,
+        burn_target_tx_id,
+        kind,
+        ..Default::default()
+    };
+    axiom_core_logic::validation::compute_signing_message_public(&tx)
+}
+
+/// The plain / heal signing message (no burn target; `Heal` when `is_heal`,
+/// else `Normal`) — the Python binding's surface (`axiom_sdk_py.build_signing_message`).
+/// A thin call of [`signing_message`]; never a second layout.
 pub fn build_signing_message(
-    consumed_state_id: &[u8],
+    consumed_state_id: &[u8; 32],
     wallet_seq: u64,
     sender_wallet_id: &str,
     receiver_wallet_id: &str,
@@ -88,110 +93,57 @@ pub fn build_signing_message(
     epoch: u64,
     is_heal: bool,
 ) -> Vec<u8> {
-    build_signing_message_full(
+    use axiom_core_logic::types::TxKind;
+    signing_message(
         consumed_state_id, wallet_seq, sender_wallet_id, receiver_wallet_id,
-        amount, reference, nonce, epoch, is_heal, false,
+        amount, reference, nonce, epoch, None,
+        if is_heal { TxKind::Heal } else { TxKind::Normal },
     )
 }
 
-/// Build signing message with all mode flags.
-pub fn build_signing_message_full(
-    consumed_state_id: &[u8],
-    wallet_seq: u64,
-    sender_wallet_id: &str,
-    receiver_wallet_id: &str,
-    amount: u64,
-    reference: &str,
-    nonce: u64,
-    epoch: u64,
-    is_heal: bool,
-    is_genesis_claim: bool,
-) -> Vec<u8> {
-    // The normal-TX message is the burn message with a zeroed
-    // burn_target_tx_id, plus the genesis bind. Delegating keeps
-    // `build_burn_signing_message` the single owner of the byte
-    // layout so the two signing-message builders can't drift (the
-    // §12 one-builder rule for hash/sig-bound bytes).
-    let mut msg = build_burn_signing_message(
-        consumed_state_id, wallet_seq, sender_wallet_id, receiver_wallet_id,
-        amount, reference, nonce, epoch, &[0u8; 32], is_heal,
-    );
-    if is_genesis_claim {
-        msg.extend_from_slice(b"AXIOM_GENESIS_CLAIM_BIND");
-        msg.push(0x01);
-    }
-    msg
-}
-
-/// Append the YPX-020 HAL signing-message bind for a HAL self-send.
+/// §5.2.3 — **THE tier → `TxKind` mapping, in one place.**
 ///
-/// Mirrors Core's `compute_signing_message` (validation.rs): a
-/// `HalReanchor`/`HalComplete` message is the plain self-send message
-/// (NOT `is_heal`, so no `AXIOM_HEAL_BIND`) followed by the kind-specific
-/// HAL bind. The bind makes the kind unflippable by an intermediary after
-/// signing — it gates the CL2 overlap relaxation (re-anchor) and the
-/// hibernation-clear (complete). No-op for any non-HAL kind.
+/// `0` (and anything unrecognised) is the ordinary §17.11 genesis airdrop, which
+/// is what every pre-existing caller means; `2` is Foundation, `3` is Community.
 ///
-/// This is the single owner of the HAL bind byte layout. The native
-/// imperative path (`sdk/client/src/heal.rs`) appends these same bytes
-/// inline; that site should migrate to this helper (Linux follow-up) so
-/// the two can never drift.
-pub fn append_hal_signing_bind(msg: &mut Vec<u8>, kind: &axiom_core_logic::types::TxKind) {
+/// ⚠ **WHY THIS IS A FUNCTION AND NOT A `match` AT EACH CALLER.** It was written
+/// twice: `sdk/client/src/send.rs` had it, and `sdk/core/src/ump.rs` — the
+/// BROWSER's builder — did not, so a browser claim shipped a tier-2/3 amount as a
+/// plain `GenesisClaim` and Core refused it with `GenesisClaimInvalidAmount`.
+/// Measured from a real browser claim on 2026-09-07.
+///
+/// The two paths are different DRIVERS of the same SDK (the Python harness goes
+/// through the imperative one, the webclient through the machines), so a rule
+/// written twice is a rule that gets updated once. Adding a tier is now ONE edit
+/// and the compiler finds the callers.
+///
+/// ⚠ The kind is BOUND into the signing message for a subsidy claim
+/// ([`signing_message`], Core's builder) so an intermediary cannot re-label a claim
+/// after signing — relabelling is how a tier-3 claim would become a tier-2 draw.
+pub fn claim_kind_for_tier(tier: u8) -> axiom_core_logic::types::TxKind {
     use axiom_core_logic::types::TxKind;
-    if kind == &TxKind::HalReanchor {
-        msg.extend_from_slice(b"AXIOM_HAL_REANCHOR_BIND");
-        msg.push(0x01);
-    } else if kind == &TxKind::Recall {
-        // YPX-022 — mirror of Core's compute_signing_message (validation.rs):
-        // binds is_recall so the consensus-relevant flag is unflippable by an
-        // intermediary after signing. Same bytes the native path appends
-        // inline (sdk/client/src/heal.rs).
-        msg.extend_from_slice(b"AXIOM_RECALL_BIND");
-        msg.push(0x01);
+    match tier {
+        2 => TxKind::ValidatorFoundationStakeClaim,
+        3 => TxKind::ValidatorCommunityStakeClaim,
+        _ => TxKind::GenesisClaim,
     }
 }
 
-/// Build signing message for a burn TX.
+/// YPX-022 §2.2.1 — the digest a sender signs to RESERVE a recall at Nabla
+/// (consume-once): `BLAKE3("AXIOM_RECALL" ‖ txid)`.
 ///
-/// Mirrors Core's `compute_signing_message` (validation.rs) for burn-class
-/// TXs: real `burn_target_tx_id` in the bind position, and `AXIOM_HEAL_BIND`
-/// appended when `is_heal == true`.
-///
-/// `receiver_wallet_id` must match the TX CBOR's receiver_wallet_id field.
-/// For scar-burn (a self-send heal that bypasses the operator FACT-depth
-/// gate via `is_heal && sender==receiver`), the caller passes the sender's
-/// own wallet_id and `is_heal=true`. Pre-fix, this helper hardcoded
-/// `BURN/00000000` and never bound is_heal — the resulting signature
-/// could not verify under Lambda's actual exemption path, so every
-/// scar-burn TX was rejected at the depth gate it was trying to clear.
-pub fn build_burn_signing_message(
-    consumed_state_id: &[u8],
-    wallet_seq: u64,
-    sender_wallet_id: &str,
-    receiver_wallet_id: &str,
-    amount: u64,
-    reference: &str,
-    nonce: u64,
-    epoch: u64,
-    burn_target_tx_id: &[u8],
-    is_heal: bool,
-) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(256);
-    msg.extend_from_slice(consumed_state_id);
-    msg.extend_from_slice(&wallet_seq.to_le_bytes());
-    msg.extend_from_slice(sender_wallet_id.as_bytes());
-    msg.extend_from_slice(receiver_wallet_id.as_bytes());
-    msg.extend_from_slice(&amount.to_le_bytes());
-    msg.extend_from_slice(reference.as_bytes());
-    msg.extend_from_slice(&nonce.to_le_bytes());
-    msg.extend_from_slice(&epoch.to_le_bytes());
-    msg.extend_from_slice(burn_target_tx_id);
-    msg.extend_from_slice(b"AXIOM/2.11");
-    if is_heal {
-        msg.extend_from_slice(b"AXIOM_HEAL_BIND");
-        msg.push(0x01);
-    }
-    msg
+/// KI#55 (2026-10-02) — THE one SDK builder (RULE 1 / Pattern 1). The native
+/// `heal::recall` and the browser `HealMachine::build_recall_request` each
+/// assembled this preimage inline. The verifier is Nabla's
+/// `register_recall_core` (`nabla_node.rs`), which may not import
+/// `axiom_core_logic::compute` (the cc.rs boundary tripwire), so the
+/// cross-crate pair stays coupled by the KAT on both sides (D4 option c):
+/// `recall_reservation_digest_kat` here.
+pub fn recall_reservation_digest(txid: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"AXIOM_RECALL");
+    h.update(txid);
+    *h.finalize().as_bytes()
 }
 
 /// Compute the genesis state_id for a wallet at a given tier.
@@ -238,6 +190,89 @@ pub fn compute_genesis_state_id(public_key: &[u8], k: u8, proof_type: u8) -> Vec
 ///   ZKP-capable validators get selected ahead of DMAP-only ones in
 ///   the same overlap class. DMAP-only validators are still eligible
 ///   if the ZKP-capable pool can't fill the request.
+/// Apply the protocol's validator-selection RULE to a candidate set and an
+/// exclusion list that the CALLER supplies.
+///
+/// ⚠ **CHOOSING VALIDATORS IS NOT THE SDK'S JOB — POLICY BELONGS TO THE CLIENT.**
+/// (design decision 2026-08-19; normative in YP-SDK §5.1, front-end duty in §6.5.)
+/// Both `available_ids` and `blacklist` are INPUTS. This function decides only:
+/// filter the given blacklist, no hard tier filter, S-ABR overlap-first ordering
+/// against `prev_validator_ids`, then a deterministic `k` pick from `seed`. It
+/// does not decide who exists, who is reachable, or who is "bad".
+///
+/// **The line is the KIND OF EVIDENCE.** The SDK may act on protocol evidence it
+/// verifies itself — an `E_SABR_HASH_MISMATCH` reply, or a validator in
+/// `wallet.poisoned_committers()`. It must NOT act on operational judgements
+/// (reachability, latency, cost, jurisdiction): it cannot verify them and they
+/// are not protocol facts.
+///
+/// **Why reachability especially cannot live here:** a validator advertises
+/// SEVERAL carriers, so "unreachable" is carrier-specific — one that refuses a
+/// TOT connect may be fine over email. Judging it would require the SDK to own
+/// carrier topology and failover policy, which belong to the app that chose the
+/// carriers (see the SDK ↔ transport boundary in CLAUDE.md).
+///
+/// The client's lever is `Wallet::{set_reactive_blacklist,
+/// add_to_reactive_blacklist}`, surfaced on BOTH the Python bindings and the
+/// FFI, and never populated by the SDK.
+///
+/// ⚠ Do NOT "fix" a down validator by adding avoidance here. That was KI#98's
+/// first draft and it is the wrong layer. `nabla_picker.rs` DOES avoid dead
+/// Nabla nodes, and that is correct rather than inconsistent: a Nabla node is
+/// the ONE destination the SDK reaches directly (txid registration is
+/// protocol-mandatory), so it owns dead-Nabla handling by necessity. Validators
+/// are reached THROUGH carriers. See KnownIssues KI#98.
+/// **`avoid` — reachability, as an ORDERING input (2026-09-13,
+/// `AXIOM_DESIGN_CarrierBoundary.md` §4.3/§4.6).** Validators the client has
+/// recently failed to reach. They are moved to the BACK of the candidate order
+/// and nothing else: never removed. That is what makes a previous witness on
+/// the list still seatable — the S-ABR overlap quota is filled from the
+/// previous-witness pool regardless of where in the order they sit, so a wallet
+/// whose previous witnesses are all "unreachable" still forms an overlapping
+/// set and tries them, rather than being pushed into dead overlap (the KI#101 /
+/// KI#153 wedge, whose only exit is HAL). This is not the operational judgement
+/// KI#98 forbids: the SDK judges nothing, it orders by what the client told it.
+///
+/// KI#101 (2026-09-12): the S-ABR overlap the previous round requires could
+/// not be seated from the reachable (non-blacklisted) previous witnesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlapShortfall {
+    pub required: usize,
+    pub reachable: usize,
+}
+
+/// The S-ABR overlap a candidate set must seat, and whether `candidate_ids`
+/// seats it. ONE owner of the requirement (RULE 1): `select_validators` calls
+/// it on the pool it selects from, and the client's resume substitution
+/// (YP-SDK §4.6e, KI#100) calls it on the FINAL pinned+substituted set — so a
+/// resumed round is judged by exactly the rule a fresh selection is.
+///
+/// Returns `Ok(required)` — the overlap count the caller must seat (0 when
+/// there are no previous witnesses: a genesis round has no overlap) — or the
+/// same `OverlapShortfall` a fresh selection reports (KI#101).
+///
+/// The requirement is `sabr_overlap(prev_k)` when the previous round had
+/// `prev_k >= 3` witnesses, else `sabr_overlap(k)` — the previous round's k,
+/// not this one's (constants.rs).
+pub fn check_sabr_overlap(
+    candidate_ids: &[[u8; 32]],
+    prev_validator_ids: &[[u8; 32]],
+    k: usize,
+) -> Result<usize, OverlapShortfall> {
+    if prev_validator_ids.is_empty() {
+        return Ok(0);
+    }
+    let prev_k = prev_validator_ids.len();
+    let required = if prev_k >= 3 { sabr_overlap(prev_k) } else { sabr_overlap(k) };
+    let reachable = candidate_ids.iter()
+        .filter(|id| prev_validator_ids.contains(id))
+        .count();
+    if reachable < required {
+        return Err(OverlapShortfall { required, reachable });
+    }
+    Ok(required)
+}
+
 pub fn select_validators(
     available_ids: &[[u8; 32]],
     proof_caps: Option<&[crate::app::ProofCap]>,
@@ -245,8 +280,9 @@ pub fn select_validators(
     k: usize,
     prev_validator_ids: &[[u8; 32]],
     blacklist: &[[u8; 32]],
+    avoid: &[[u8; 32]],
     random_seed: &[u8],
-) -> Vec<usize> {
+) -> Result<Vec<usize>, OverlapShortfall> {
     use alloc::collections::BTreeSet;
 
     let bl: BTreeSet<[u8; 32]> = blacklist.iter().copied().collect();
@@ -269,8 +305,28 @@ pub fn select_validators(
     //     `requires_zkp` is now strictly a SOFT preference applied
     //     in (3) — never an exclusion.
 
+    // The overlap requirement, judged ONCE over the non-blacklisted pool —
+    // every candidate survives the ordering steps below, so the pool the
+    // general path splits into overlap/fresh is exactly this one.
+    let pool_ids: Vec<[u8; 32]> = available.iter().map(|&i| available_ids[i]).collect();
+    let required_overlap = check_sabr_overlap(&pool_ids, prev_validator_ids, k)?;
+
     if available.len() <= k {
-        return available;
+        // KI#101: even a "take everyone reachable" set must seat the previous
+        // round's overlap, or the round is doomed — said so above.
+        if !prev_validator_ids.is_empty() {
+            // Overlap first, fresh last — the same order the general path returns
+            // (see the end of this function). The caller's list order is not a
+            // hop order: returned as-is, a fresh validator could run hop 0 with no
+            // overlap signatures and Core CL2 refuses it (E_SABR_INSUFFICIENT_OVERLAP).
+            // Measured 2026-09-14: a certificate request with issuers alpha, beta,
+            // gamma after a round witnessed by gamma, beta, delta sent alpha first.
+            let (mut overlap, fresh): (Vec<usize>, Vec<usize>) = available.iter().copied()
+                .partition(|&i| prev_validator_ids.contains(&available_ids[i]));
+            overlap.extend(fresh);
+            return Ok(overlap);
+        }
+        return Ok(available);
     }
 
     // (3) Deterministic shuffle, then ALWAYS stable-partition
@@ -292,15 +348,26 @@ pub fn select_validators(
         shuffled.extend(dmap);
     }
 
+    // (3b) Reachability: stable-partition the AVOIDED to the back. An
+    //      ordering, not a filter — every index in `shuffled` survives this
+    //      step, so the overlap/fresh split below still sees every previous
+    //      witness and the quota is still filled from them. (Runs after the
+    //      ZKP partition on purpose: reachable beats fast.)
+    if !avoid.is_empty() {
+        let av: BTreeSet<[u8; 32]> = avoid.iter().copied().collect();
+        let (front, back): (Vec<usize>, Vec<usize>) =
+            shuffled.iter().copied().partition(|&i| !av.contains(&available_ids[i]));
+        shuffled = front;
+        shuffled.extend(back);
+    }
+
     if prev_validator_ids.is_empty() {
         // Genesis: any k validators (front of the [optionally
         // ZKP-preferred] shuffled order).
-        return shuffled[..k].to_vec();
+        return Ok(shuffled[..k].to_vec());
     }
 
     let prev_set: BTreeSet<[u8; 32]> = prev_validator_ids.iter().copied().collect();
-    let prev_k = prev_validator_ids.len();
-    let required_overlap = if prev_k >= 3 { sabr_overlap(prev_k) } else { sabr_overlap(k) };
 
     // Split into overlap and fresh pools (preserving the
     // ZKP-preferred order from the partition above).
@@ -314,8 +381,34 @@ pub fn select_validators(
         }
     }
 
-    // Select required overlap from overlap pool
-    let overlap_count = core::cmp::min(required_overlap, overlap_pool.len());
+    // Select required overlap from overlap pool.
+    //
+    // KI#101 (2026-08-19, FIXED 2026-09-12 — the `min()` below became an Err). The
+    // blacklist was applied at step (1), ABOVE, before this split. So a caller
+    // that excludes enough PREVIOUS witnesses shrinks `overlap_pool`, and this
+    // line then returns a set with fewer overlap members than
+    // `sabr_overlap(prev_k)` requires — with no error and no signal. The caller
+    // sees a plausible k-sized set and finds out a full round later, when
+    // Lambda rejects with `insufficient overlap`. Plenty of total candidates;
+    // what is short is the one thing that carries continuity.
+    //
+    // Not a fund-safety hole — Lambda re-checks S-ABR authoritatively and
+    // refuses the round (RULE 5: the SDK is not the enforcer here, and
+    // correctly is not). It is an API-honesty defect: reporting success for a
+    // request that was not satisfied.
+    //
+    // Until it is fixed SDK-side, a CLIENT that maintains an exclusion list
+    // must not let that list starve the overlap. The reference client-side
+    // guard is `tests/soak_test_v2.py::_apply_validator_avoid`, which re-admits
+    // the soonest-expiring previous witnesses rather than drop below
+    // `sabr_overlap(prev_k)`. See KnownIssues KI#101 and YP-SDK §5.1/§6.5.
+    // KI#101 FIXED 2026-09-12: the shortfall is an ERROR, not a silent `min()`.
+    // Judged above by `check_sabr_overlap` over the same pool (`overlap_pool`
+    // is that pool's previous-witness members, so `overlap_pool.len() >=
+    // required_overlap` holds here by construction); pinned so a reordering
+    // of the steps above cannot silently reopen KI#101.
+    debug_assert!(overlap_pool.len() >= required_overlap);
+    let overlap_count = required_overlap;
     let mut selected: Vec<usize> = overlap_pool[..overlap_count].to_vec();
 
     // Fill remaining from fresh + leftover overlap
@@ -338,7 +431,7 @@ pub fn select_validators(
     let mut result = Vec::with_capacity(k);
     result.append(&mut overlap_selected);
     result.append(&mut fresh_selected);
-    result
+    Ok(result)
 }
 
 /// Update wallet state after a successful k-witness send.
@@ -432,9 +525,319 @@ pub fn build_fee_breakdown(
         .collect()
 }
 
+/// §23.15 TVL (KI#227) — the LOWEST attested OODS tick this wallet's next
+/// transaction must carry for Core's `verify_tx_velocity` to accept it, or `None`
+/// when Core would not measure velocity at all (no previous receipt, a pre-OODS
+/// receipt, or a `tick == 0` recovery-scar flag — the same skips Core takes).
+///
+/// The floor is Core's own: `TX_VELOCITY_MIN_TICKS{_DEV}` selected through the ONE
+/// `dev_or_real` on the k-signed `prev.is_dev_class`, projected with
+/// `TickCount::to_secs` (a tick COUNT onto the unix-second tick VALUE scale —
+/// never a raw literal, KI#131). `prev` is the receipt Core reads as
+/// `prev_receipts.last()`.
+///
+/// ⚠ RULE 1 note: Core's comparison `check_tx_velocity_ticks` is private to
+/// `validation.rs`; exposing it would touch `core/logic` (a CoreID-neutral
+/// visibility change, but out of scope for an SDK-only fix). This mirrors its one
+/// line (`cur < prev + min.to_secs()` ⇒ too fast) from the same consts, and
+/// `tvl_floor_matches_core_boundary` pins it to Core's published values.
+pub fn tvl_floor_tick(prev: &axiom_core_logic::types::Receipt) -> Option<u64> {
+    let prev_tick = prev.oods_flag.as_ref()?.tick;
+    if prev_tick == 0 {
+        return None;
+    }
+    let min_ticks = axiom_core_logic::types::dev_or_real(
+        prev.is_dev_class,
+        axiom_core_logic::validation::TX_VELOCITY_MIN_TICKS_DEV,
+        axiom_core_logic::validation::TX_VELOCITY_MIN_TICKS,
+    );
+    Some(prev_tick.saturating_add(min_ticks.to_secs()))
+}
+
+/// §23.15 TVL (KI#227) — `Some(floor_tick)` when the reading a send is about to
+/// carry CANNOT clear Core's velocity floor, so the caller must fetch a fresh one
+/// before spending a witness round; `None` when it clears (or Core would not
+/// measure: no prior tick, or no reading carried — Core defers on both).
+///
+/// Why this exists: the carried reading is the one CACHED from the previous
+/// register ack (YPX-021 §8.2). If that register failed, the cache still holds
+/// the reading the previous send itself carried — the very tick stamped into
+/// `prev.oods_flag` — so every later send is `E_TX_VELOCITY_TOO_FAST` however
+/// long the wallet waits (found live 2026-09-29, KI#227).
+pub fn tvl_reading_short(
+    prev: Option<&axiom_core_logic::types::Receipt>,
+    carried: Option<&axiom_core_logic::types::NablaOodsAttestation>,
+) -> Option<u64> {
+    let floor = tvl_floor_tick(prev?)?;
+    let att = carried?;
+    (att.tick < floor).then_some(floor)
+}
+
+/// §23.15 TVL (KI#227) — the typed local refusal (`ErrorCode::TxVelocityWait`).
+/// `fresh_tick = Some(t)`: a fresh reading was fetched and is still inside the
+/// floor ⇒ `RetryAfter(floor − t)` (≥ 1 s). `None`: no Nabla node answered with a
+/// reading ⇒ `Retry`. The seconds are ALSO in the message (`retry_after=<secs>`)
+/// because the Python binding surfaces only `[code] message` (plan A6).
+pub fn tvl_wait_error(floor_tick: u64, fresh_tick: Option<u64>) -> crate::errors::SdkError {
+    use crate::errors::{ErrorCode, SdkError};
+    match fresh_tick {
+        Some(t) => {
+            let secs = floor_tick.saturating_sub(t).max(1);
+            SdkError::retry_after(
+                ErrorCode::TxVelocityWait,
+                secs,
+                alloc::format!(
+                    "Too soon after this wallet's previous transaction (§23.15 velocity limit): \
+                     the fresh Nabla tick {t} is below the floor {floor_tick}; retry_after={secs} s. \
+                     Nothing was witnessed and no funds moved."
+                ),
+            )
+        }
+        None => SdkError::from_code(
+            ErrorCode::TxVelocityWait,
+            alloc::format!(
+                "The cached Nabla OODS reading cannot clear the §23.15 velocity floor (tick \
+                 {floor_tick}) and no Nabla node answered with a fresh one. Nothing was \
+                 witnessed and no funds moved; retry when a Nabla node is reachable."
+            ),
+        ),
+    }
+}
+
+/// KI#239 (residual) — the typed local refusal when Core judges a round on an
+/// attested tick (`round_needs_attested_tick`), nothing is cached, and no Nabla
+/// node answered with a reading: retryable `NetworkTimeout`, nothing witnessed.
+/// ONE builder for the native `ensure_required_reading` and the WASM
+/// `SendMachine` (RULE 1).
+pub fn required_reading_unavailable_error() -> crate::errors::SdkError {
+    crate::errors::SdkError::retryable(
+        crate::errors::ErrorCode::NetworkTimeout,
+        "this round's prior witnesses carry their validator certificates, so Core \
+         judges them on a Nabla-attested tick (KI#130) and refuses the round without \
+         one — none is cached, and no Nabla node answered with an OODS reading. \
+         Nothing was witnessed; retry when a Nabla node is reachable.",
+    )
+}
+
+/// KI#239 / KI#130 — will Core REFUSE this witness round when it carries no
+/// Nabla-attested tick (`E_VBC_NO_ATTESTED_TICK`)?
+///
+/// Core's CL2/CL3 `vbc::verify_vbc_expiry` judges the certificates of the prior
+/// round's witnesses on the round's ATTESTED tick, never on the sender-chosen
+/// `tx.epoch` (KI#130, ruled 2026-09-21), and fails closed when
+/// `oods_attestation` is absent. It does so exactly when some prev-receipt
+/// witness sig carries a `vbc_bundle` and neither endpoint is an Ark (K_ARK)
+/// address — the Ark tier is offline by design and keeps `tx.epoch`.
+///
+/// ⚠ RULE 1: this does NOT restate that condition. It ASKS Core: the SAME
+/// `verify_vbc_expiry` every validator runs, on a witness-mode input carrying
+/// these endpoints + prev receipts and NO attestation, and reports whether Core
+/// answers `VBCNoAttestedTick`. If Core's condition moves, this moves with it.
+/// The other `PublicInputs` fields come from Core's own builder
+/// (`build_cl5_attestation_inputs`) and are irrelevant to the attested-tick
+/// decision, which `verify_vbc_expiry` takes before reading anything else.
+/// `tx.epoch` is set non-zero so a `dev-mode` build's epoch-0 bypass cannot
+/// mask the answer. Pinned by `round_needs_attested_tick_asks_core`.
+///
+/// Why the SDK needs it: a witness round whose answer is `true` and carries no
+/// reading is refused deterministically at the first hop — the §5.2.3 subsidy
+/// claim did exactly that (it carried a hardcoded `None`) after its claimant's
+/// certificate round, measured live 2026-10-01 (KI#239). A wallet's FIRST
+/// transaction (no prev receipts) answers `false`.
+pub fn round_needs_attested_tick(
+    sender_wallet_id: &str,
+    receiver_wallet_id: &str,
+    prev_receipts: &[axiom_core_logic::types::Receipt],
+) -> bool {
+    use axiom_core_logic::types::{ChequeBundle, CoreLogicMode, ValidationError, WalletFormat};
+    let empty = ChequeBundle { cheques: Vec::new(), fact_chain: None };
+    let mut inputs = axiom_core_logic::cl5_inputs::build_cl5_attestation_inputs(
+        &[0u8; 32], &empty, 0, 0, 0, 0, 0, 0, WalletFormat::CURRENT, [0u8; 32], Vec::new(), None, None, None, [0u8; 32],
+    );
+    inputs.mode = CoreLogicMode::CL2;
+    inputs.cheque_bundle = None;
+    inputs.transaction.sender_wallet_id = alloc::string::String::from(sender_wallet_id);
+    inputs.transaction.receiver_wallet_id = alloc::string::String::from(receiver_wallet_id);
+    inputs.transaction.epoch = 1;
+    inputs.prev_receipts = prev_receipts.to_vec();
+    inputs.oods_attestation = None;
+    matches!(
+        axiom_core_logic::vbc::verify_vbc_expiry(&inputs),
+        Err(ValidationError::VBCNoAttestedTick)
+    )
+}
+
+#[cfg(test)]
+pub(crate) mod tvl_tests {
+    use super::*;
+    use axiom_core_logic::validation::{TX_VELOCITY_MIN_TICKS, TX_VELOCITY_MIN_TICKS_DEV};
+
+    fn receipt(tick: Option<u64>, dev: bool) -> axiom_core_logic::types::Receipt {
+        let mut r: axiom_core_logic::types::Receipt =
+            ciborium::from_reader(crate::machines::test_receipt_cbor().as_slice()).unwrap();
+        r.oods_flag = tick.map(|t| axiom_core_logic::types::OodsFlag { tick: t, oods_size: 1, healthy: true });
+        r.is_dev_class = dev;
+        r
+    }
+    fn reading(tick: u64) -> axiom_core_logic::types::NablaOodsAttestation {
+        axiom_core_logic::types::NablaOodsAttestation {
+            oods_size: 1, tick, baseline_size: 1, baseline_tick: 1, nabla_node_pk: [0; 32],
+            nabla_signature: alloc::vec::Vec::new(), nbc_issuer_pk: alloc::vec::Vec::new(),
+            nbc_signature: alloc::vec::Vec::new(), nbc_commitment: alloc::vec::Vec::new(),
+        }
+    }
+
+    /// KI#227 — the SDK floor is Core's: `prev + TX_VELOCITY_MIN_TICKS{_DEV}.to_secs()`
+    /// keyed on the k-signed `is_dev_class`; Core's own skips (no flag, tick 0, no
+    /// reading carried) are skips here. Boundary = Core's `cur < prev + gap` ⇒ too fast.
+    /// MUTATION (run 2026-09-29): ignore `is_dev_class` (always the real floor) ⇒ red.
+    #[test]
+    fn tvl_floor_matches_core_boundary() {
+        let real = 1_000 + TX_VELOCITY_MIN_TICKS.to_secs();
+        let dev = 1_000 + TX_VELOCITY_MIN_TICKS_DEV.to_secs();
+        assert_ne!(real, dev, "the dev twin is a different floor");
+        assert_eq!(tvl_floor_tick(&receipt(Some(1_000), false)), Some(real));
+        assert_eq!(tvl_floor_tick(&receipt(Some(1_000), true)), Some(dev));
+        assert_eq!(tvl_floor_tick(&receipt(Some(0), false)), None, "tick 0 = recovery scar, Core skips");
+        assert_eq!(tvl_floor_tick(&receipt(None, false)), None, "pre-OODS receipt, Core skips");
+        let prev = receipt(Some(1_000), false);
+        assert_eq!(tvl_reading_short(Some(&prev), Some(&reading(real - 1))), Some(real));
+        assert_eq!(tvl_reading_short(Some(&prev), Some(&reading(real))), None, "AT the floor clears");
+        assert_eq!(tvl_reading_short(Some(&prev), Some(&reading(1_000))), Some(real), "the failed-register shape");
+        assert_eq!(tvl_reading_short(Some(&prev), None), None, "no reading carried: Core defers");
+        assert_eq!(tvl_reading_short(None, Some(&reading(1))), None, "first tx: nothing to space from");
+        let e = tvl_wait_error(real, Some(real - 7));
+        assert_eq!(e.code, crate::errors::ErrorCode::TxVelocityWait);
+        assert_eq!(e.recovery, crate::errors::Recovery::RetryAfter(7));
+        assert_eq!(tvl_wait_error(real, None).recovery, crate::errors::Recovery::Retry);
+        assert!(!crate::errors::ErrorCode::TxVelocityWait.is_wallet_terminal());
+    }
+
+    /// A prior witness sig that carries (or not) its validator certificate — the
+    /// shape every real k=3 receipt has once the witnesses hold VBCs.
+    pub(crate) fn witness_sig(with_vbc: bool) -> axiom_core_logic::types::WitnessSig {
+        use axiom_core_logic::types::{VBCProofBundle, WitnessSig, VBC};
+        let vbc = VBC {
+            genesis_lineage: [0u8; 32], network_size_baseline: 0, baseline_tick: 0, version: 9,
+            validator_id: [7u8; 32], subject_pubkey_sphincs: alloc::vec![7u8; 32],
+            subject_pubkey_dilithium: alloc::vec![], subject_pubkey_ed25519: alloc::vec![7u8; 32],
+            pgp_fingerprint: alloc::vec![], node_name: alloc::string::String::new(), proof_cap: alloc::string::String::new(),
+            issued_at: 1, expires_at: u64::MAX, chain_depth: 0, issuer_set: alloc::vec![], signatures: alloc::vec![],
+            max_tx: 0, founding_vbc_hash: [0u8; 32], nabla_registration: None,
+        };
+        WitnessSig {
+            validator_id: [7u8; 32], validator_pk: alloc::vec![7u8; 32],
+            vbc_bundle: with_vbc.then(|| VBCProofBundle {
+                target_vbc: vbc, supporting_vbcs: alloc::vec![], candidacy_pulse: None, renewal_work_receipt: None,
+            }),
+            carrier_type: "tot".into(), carrier_address: "v".into(), signature: alloc::vec![7u8; 64],
+            execution_proof: alloc::vec::Vec::new(), proof_type: 1, availability_attestation: None,
+            validator_hints: alloc::vec::Vec::new(), fact_signature: None, checkpoint_sig: None,
+            receipt_signature: None, receipt_commitment_sig: None, rate_bps: 0, slot_amount: 0,
+        }
+    }
+
+    /// The tier-`k` address of a deterministic test key (`K_ARK` = 0, Standard = 3).
+    fn address_at(k: u8) -> alloc::string::String {
+        let pk = [0x5Au8; 32];
+        axiom_core_logic::wallet_id::generate_all_wallet_ids("claimant@axiom.internal", "42", &pk).unwrap()
+            .into_iter().find(|(_, kk, _, _)| *kk == k).map(|(a, _, _, _)| a).unwrap()
+    }
+
+    /// KI#239 — `round_needs_attested_tick` is Core's answer, not a copy of it:
+    /// TRUE exactly when Core's `verify_vbc_expiry` refuses a no-reading witness
+    /// round — a prev receipt whose witness carries a VBC, neither endpoint Ark.
+    /// FALSE for a first tx (no prev receipts — the genesis airdrop), for prior
+    /// witnesses without certificates, and for an Ark endpoint (offline tier).
+    /// MUTATION (run 2026-10-01): body → `false` (the old "genesis claim exempt"
+    /// premise) ⇒ red at "a claimant that ran its certificate round".
+    #[test]
+    fn round_needs_attested_tick_asks_core() {
+        let std_addr = address_at(axiom_core_logic::wallet_id::K_DEFAULT);
+        let ark_addr = address_at(axiom_core_logic::wallet_id::K_ARK);
+        let mut with_vbc = receipt(Some(1_000), false);
+        with_vbc.witness_sigs = alloc::vec![witness_sig(false), witness_sig(true), witness_sig(false)];
+        let mut without_vbc = receipt(Some(1_000), false);
+        without_vbc.witness_sigs = alloc::vec![witness_sig(false); 3];
+
+        assert!(round_needs_attested_tick(&std_addr, &std_addr, core::slice::from_ref(&with_vbc)),
+            "a claimant that ran its certificate round: Core refuses it without a reading");
+        assert!(!round_needs_attested_tick(&std_addr, &std_addr, &[]),
+            "a wallet's first tx (genesis airdrop): nothing for Core to judge");
+        assert!(!round_needs_attested_tick(&std_addr, &std_addr, core::slice::from_ref(&without_vbc)),
+            "prior witnesses without certificates: nothing to judge");
+        assert!(!round_needs_attested_tick(&ark_addr, &std_addr, core::slice::from_ref(&with_vbc)),
+            "an Ark sender keeps tx.epoch (offline tier)");
+        assert!(!round_needs_attested_tick(&std_addr, &ark_addr, core::slice::from_ref(&with_vbc)),
+            "an Ark receiver keeps tx.epoch (offline tier)");
+    }
+
+    /// KI#239 redeem residual (D-239-2), MEASURED 2026-10-02 — a CL5 redeem
+    /// never needs an attested tick for VBC expiry. Core's KI#130 rule
+    /// (`vbc::verify_vbc_expiry`) has exactly three callers — `execute_cl2`,
+    /// `execute_cl3`, `execute_cl3_zkp_checkpoint` — and gates the attested
+    /// requirement on `mode ∈ {CL2, CL3}`; Lambda's redeem path
+    /// (`process_redeem_request_inner` → `validate_redeem`) runs CL5 only. This
+    /// pins the gate half: the SAME inputs `round_needs_attested_tick` builds
+    /// (VBC-bearing prev receipts, no reading) are refused `VBCNoAttestedTick`
+    /// in CL2/CL3 and ACCEPTED by the rule in CL5. MUTATION: widen the gate to
+    /// CL5 (`CL2 | CL3 | CL5` in `attested_mode`) ⇒ RED.
+    #[test]
+    fn ki239_cl5_redeem_never_needs_an_attested_tick() {
+        use axiom_core_logic::types::{ChequeBundle, CoreLogicMode, ValidationError, WalletFormat};
+        let std_addr = address_at(axiom_core_logic::wallet_id::K_DEFAULT);
+        let mut with_vbc = receipt(Some(1_000), false);
+        with_vbc.witness_sigs = alloc::vec![witness_sig(false), witness_sig(true), witness_sig(false)];
+        let empty = ChequeBundle { cheques: Vec::new(), fact_chain: None };
+        let mut inputs = axiom_core_logic::cl5_inputs::build_cl5_attestation_inputs(
+            &[0u8; 32], &empty, 0, 0, 0, 0, 0, 0, WalletFormat::CURRENT, [0u8; 32], Vec::new(), None, None, None, [0u8; 32],
+        );
+        inputs.cheque_bundle = None;
+        inputs.transaction.sender_wallet_id = std_addr.clone();
+        inputs.transaction.receiver_wallet_id = std_addr;
+        inputs.transaction.epoch = 1;
+        inputs.prev_receipts = alloc::vec![with_vbc];
+        inputs.oods_attestation = None;
+        for m in [CoreLogicMode::CL2, CoreLogicMode::CL3] {
+            inputs.mode = m;
+            assert!(matches!(axiom_core_logic::vbc::verify_vbc_expiry(&inputs),
+                             Err(ValidationError::VBCNoAttestedTick)), "{m:?} requires the reading");
+        }
+        inputs.mode = CoreLogicMode::CL5;
+        assert!(!matches!(axiom_core_logic::vbc::verify_vbc_expiry(&inputs),
+                          Err(ValidationError::VBCNoAttestedTick)),
+            "CL5 (the redeem) is never judged on an attested tick");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// §5.2.3 — the tier → `TxKind` mapping is ONE rule, and these are its values.
+    ///
+    /// ⚠ THIS PINS A SHIPPED BUG. The mapping existed in the native driver and was
+    /// MISSING from the browser's builder, so a browser stake claim shipped a
+    /// tier-2/3 amount as a plain `GenesisClaim` and Core refused it with
+    /// `GenesisClaimInvalidAmount` (measured from a real browser claim,
+    /// 2026-09-07). Both drivers now call `claim_kind_for_tier`.
+    ///
+    /// ⚠ `0` AND EVERY UNKNOWN TIER MUST BE `GenesisClaim`, never a subsidy kind:
+    /// the ordinary airdrop is the default, and a stray tier must not silently
+    /// become a claim against a pool.
+    #[test]
+    fn claim_kind_for_tier_is_the_one_mapping() {
+        use axiom_core_logic::types::TxKind;
+        assert_eq!(claim_kind_for_tier(2), TxKind::ValidatorFoundationStakeClaim);
+        assert_eq!(claim_kind_for_tier(3), TxKind::ValidatorCommunityStakeClaim);
+        assert_eq!(claim_kind_for_tier(0), TxKind::GenesisClaim,
+            "tier 0 is the ordinary §17.11 airdrop");
+        for stray in [1u8, 4, 9, 255] {
+            assert_eq!(claim_kind_for_tier(stray), TxKind::GenesisClaim,
+                "an unrecognised tier ({stray}) must fall back to the ordinary \
+                 airdrop, never to a subsidy kind that draws from a pool");
+        }
+    }
 
     #[test]
     fn test_derive_owner_auth_hash_deterministic() {
@@ -443,47 +846,6 @@ mod tests {
         let h2 = derive_owner_auth_hash(&pk).unwrap();
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 32);
-    }
-
-    #[test]
-    fn test_compute_owner_proof_length() {
-        let pk = [42u8; 32];
-        let msg = b"test signing message";
-        let proof = compute_owner_proof(&pk, msg).unwrap();
-        assert_eq!(proof.len(), 64);
-    }
-
-    #[test]
-    fn test_compute_owner_proof_deterministic() {
-        let pk = [42u8; 32];
-        let msg = b"test signing message";
-        let p1 = compute_owner_proof(&pk, msg).unwrap();
-        let p2 = compute_owner_proof(&pk, msg).unwrap();
-        assert_eq!(p1, p2);
-    }
-
-    #[test]
-    fn test_owner_proof_verifies() {
-        use ed25519_dalek::Verifier;
-
-        let pk = [7u8; 32];
-        let msg = b"verify this";
-
-        // Derive verify key
-        let auth_hash = derive_owner_auth_hash(&pk).unwrap();
-        let verify_key = ed25519_dalek::VerifyingKey::from_bytes(
-            auth_hash.as_slice().try_into().unwrap()
-        ).unwrap();
-
-        // Compute proof
-        let proof = compute_owner_proof(&pk, msg).unwrap();
-        let sig = ed25519_dalek::Signature::from_bytes(
-            proof.as_slice().try_into().unwrap()
-        );
-
-        // Verify: owner_msg = BLAKE3("AXIOM_OWNER_SIG" || msg)
-        let owner_msg = blake3::hash(&[b"AXIOM_OWNER_SIG".as_slice(), msg].concat());
-        assert!(verify_key.verify(owner_msg.as_bytes(), &sig).is_ok());
     }
 
     #[test]
@@ -538,7 +900,7 @@ mod tests {
     #[test]
     fn test_select_validators_genesis() {
         let ids = vec![vid(0xa), vid(0xb), vid(0xc), vid(0xd), vid(0xe)];
-        let sel = select_validators(&ids, None, false, 3, &[], &[], b"seed1");
+        let sel = select_validators(&ids, None, false, 3, &[], &[], &[], b"seed1").unwrap();
         assert_eq!(sel.len(), 3);
         for &i in &sel {
             assert!(i < ids.len());
@@ -549,7 +911,7 @@ mod tests {
     fn test_select_validators_overlap() {
         let ids = vec![vid(0xa), vid(0xb), vid(0xc), vid(0xd), vid(0xe)];
         let prev = vec![vid(0xa), vid(0xb), vid(0xc)];
-        let sel = select_validators(&ids, None, false, 3, &prev, &[], b"seed2");
+        let sel = select_validators(&ids, None, false, 3, &prev, &[], &[], b"seed2").unwrap();
         assert_eq!(sel.len(), 3);
 
         // S-ABR: prev_k=3 → overlap=2. At least 2 of the selected
@@ -566,11 +928,24 @@ mod tests {
     }
 
     #[test]
+    fn exactly_k_available_is_still_ordered_overlap_first() {
+        // Caller order puts the fresh validator first; prev = the other two.
+        let ids = vec![vid(0xa), vid(0xb), vid(0xc)];
+        let prev = vec![vid(0xc), vid(0xb), vid(0xd)];
+        let sel = select_validators(&ids, None, false, 3, &prev, &[], &[], b"seed").unwrap();
+        assert_eq!(sel.len(), 3);
+        for &i in &sel[..2] {
+            assert!(prev.contains(&ids[i]), "hops 0 and 1 must be previous witnesses");
+        }
+        assert_eq!(ids[sel[2]], vid(0xa), "the fresh validator is the last hop");
+    }
+
+    #[test]
     fn test_select_validators_blacklist() {
         let ids = vec![vid(0xa), vid(0xb), vid(0xc), vid(0xd), vid(0xe)];
         let prev = vec![vid(0xa), vid(0xb), vid(0xc)];
         let bl = vec![vid(0xa)];
-        let sel = select_validators(&ids, None, false, 3, &prev, &bl, b"seed3");
+        let sel = select_validators(&ids, None, false, 3, &prev, &bl, &[], b"seed3").unwrap();
         assert_eq!(sel.len(), 3);
 
         // Blacklisted id must not be selected
@@ -579,10 +954,76 @@ mod tests {
         }
     }
 
+    /// KI#101: a blacklist that starves the overlap is an ERROR, not a short set.
+    #[test]
+    fn test_select_validators_overlap_shortfall_is_an_error() {
+        let ids: Vec<[u8; 32]> = (0..7u8).map(|i| [i; 32]).collect();
+        let prev = vec![[0u8; 32], [1u8; 32], [2u8; 32]]; // prev_k=3 → overlap 2
+        let bl = vec![[0u8; 32], [1u8; 32]];               // only ONE previous witness reachable
+        let r = select_validators(&ids, None, false, 3, &prev, &bl, &[], b"seed");
+        assert_eq!(r, Err(OverlapShortfall { required: 2, reachable: 1 }));
+        let ok = select_validators(&ids, None, false, 3, &prev, &bl[..1], &[], b"seed").unwrap();
+        assert_eq!(ok.len(), 3);
+    }
+
+    /// §4.6e (KI#100): the overlap rule the resume substitution re-checks over
+    /// its FINAL set is the selector's own — one owner, driven directly.
+    /// Mutation: return `Ok(required)` unconditionally → the shortfall arm
+    /// below goes red; use this round's k instead of prev_k → the prev_k=5
+    /// arm goes red.
+    #[test]
+    fn check_sabr_overlap_is_the_selectors_rule() {
+        let prev3 = vec![vid(0xa), vid(0xb), vid(0xc)];
+        assert_eq!(check_sabr_overlap(&[vid(0xa), vid(0xb), vid(0xd)], &prev3, 3), Ok(2));
+        assert_eq!(check_sabr_overlap(&[vid(0xa), vid(0xd), vid(0xe)], &prev3, 3),
+                   Err(OverlapShortfall { required: 2, reachable: 1 }),
+                   "one previous witness of three is a shortfall, exactly as select_validators reports it");
+        // prev_k = 5 → floor(5/2)+1 = 3 required, whatever THIS round's k is.
+        let prev5: Vec<[u8; 32]> = (0xa..=0xe).map(vid).collect();
+        assert_eq!(check_sabr_overlap(&[vid(0xa), vid(0xb), vid(0x1)], &prev5, 3),
+                   Err(OverlapShortfall { required: 3, reachable: 2 }));
+        assert_eq!(check_sabr_overlap(&[vid(0xa), vid(0xb), vid(0xc)], &prev5, 3), Ok(3));
+        // No previous witnesses (genesis): nothing to seat.
+        assert_eq!(check_sabr_overlap(&[vid(0x1)], &[], 3), Ok(0));
+        // prev_k < 3 falls back to this round's k (constants.rs: sabr_overlap(k)).
+        assert_eq!(check_sabr_overlap(&[vid(0xa), vid(0x1), vid(0x2)], &[vid(0xa)], 3),
+                   Err(OverlapShortfall { required: 2, reachable: 1 }),
+                   "prev_k=1, k=3 → required sabr_overlap(3)=2, reachable 1");
+    }
+
+    /// §4.3 immunity: previous witnesses on the avoid list are STILL SEATED —
+    /// `avoid` orders, it never filters. All three previous witnesses are
+    /// "unreachable" here and the round still forms with 2 of them, first.
+    #[test]
+    fn previous_witnesses_on_the_avoid_list_are_still_seated() {
+        let ids = vec![vid(0xa), vid(0xb), vid(0xc), vid(0xd), vid(0xe)];
+        let prev = vec![vid(0xa), vid(0xb), vid(0xc)];
+        let avoid = prev.clone();
+        let sel = select_validators(&ids, None, false, 3, &prev, &[], &avoid, b"immune").unwrap();
+        assert_eq!(sel.len(), 3);
+        let overlap = sel.iter().filter(|&&i| prev.contains(&ids[i])).count();
+        assert!(overlap >= 2, "overlap={overlap}: an avoided previous witness must still be seatable");
+        for &i in &sel[..2] { assert!(prev.contains(&ids[i])); }
+    }
+
+    /// With no overlap constraint, an avoided validator is picked LAST — and
+    /// when everyone is avoided the round still forms (ordering only).
+    #[test]
+    fn avoided_validators_go_last_but_are_never_excluded() {
+        let ids = vec![vid(0xa), vid(0xb), vid(0xc), vid(0xd), vid(0xe)];
+        for seed in [b"s1".as_slice(), b"s2", b"s3", b"s4"] {
+            let sel = select_validators(&ids, None, false, 3, &[], &[], &[vid(0xa)], seed).unwrap();
+            assert!(!sel.iter().any(|&i| ids[i] == vid(0xa)), "4 reachable exist; the avoided one must not be picked");
+        }
+        let all: Vec<[u8; 32]> = ids.clone();
+        let sel = select_validators(&ids, None, false, 3, &[], &[], &all, b"s").unwrap();
+        assert_eq!(sel.len(), 3, "avoid is not a filter");
+    }
+
     #[test]
     fn test_select_validators_small_pool() {
         let ids = vec![vid(0xa), vid(0xb)];
-        let sel = select_validators(&ids, None, false, 3, &[], &[], b"seed4");
+        let sel = select_validators(&ids, None, false, 3, &[], &[], &[], b"seed4").unwrap();
         // Pool smaller than k → return all available
         assert_eq!(sel.len(), 2);
     }
@@ -591,8 +1032,8 @@ mod tests {
     fn test_select_validators_deterministic() {
         let ids = vec![vid(0xa), vid(0xb), vid(0xc), vid(0xd), vid(0xe)];
         let prev = vec![vid(0xa), vid(0xb), vid(0xc)];
-        let s1 = select_validators(&ids, None, false, 3, &prev, &[], b"same_seed");
-        let s2 = select_validators(&ids, None, false, 3, &prev, &[], b"same_seed");
+        let s1 = select_validators(&ids, None, false, 3, &prev, &[], &[], b"same_seed").unwrap();
+        let s2 = select_validators(&ids, None, false, 3, &prev, &[], &[], b"same_seed").unwrap();
         assert_eq!(s1, s2);
     }
 
@@ -610,7 +1051,7 @@ mod tests {
         ];
         // ZKP-tier send with no prev (genesis branch).
         // Hard-filter drops {b, d, e}; pool of 2 fits in k=2.
-        let sel = select_validators(&ids, Some(&caps), true, 2, &[], &[], b"seed");
+        let sel = select_validators(&ids, Some(&caps), true, 2, &[], &[], &[], b"seed").unwrap();
         assert_eq!(sel.len(), 2);
         for &i in &sel {
             assert_eq!(caps[i], ProofCap::Zkvm,
@@ -628,7 +1069,7 @@ mod tests {
             ProofCap::Zkvm, ProofCap::Dmap, ProofCap::Zkvm,
             ProofCap::Dmap, ProofCap::Dmap,
         ];
-        let sel = select_validators(&ids, Some(&caps), false, 2, &[], &[], b"seed");
+        let sel = select_validators(&ids, Some(&caps), false, 2, &[], &[], &[], b"seed").unwrap();
         assert_eq!(sel.len(), 2);
         // Both picks should be ZKP-capable since the ZKP-capable
         // pool size (2) is enough to satisfy k=2 by itself.
@@ -645,7 +1086,7 @@ mod tests {
         let caps = vec![
             ProofCap::Zkvm, ProofCap::Dmap, ProofCap::Dmap, ProofCap::Dmap,
         ];
-        let sel = select_validators(&ids, Some(&caps), false, 3, &[], &[], b"seed");
+        let sel = select_validators(&ids, Some(&caps), false, 3, &[], &[], &[], b"seed").unwrap();
         assert_eq!(sel.len(), 3);
         // Exactly 1 ZKP + 2 DMAP picks.
         let zkp_picked = sel.iter().filter(|&&i| caps[i] == ProofCap::Zkvm).count();
@@ -664,7 +1105,7 @@ mod tests {
         // serves the ZKP TX through DMAP validators with a warning).
         let ids = vec![vid(0xa), vid(0xb), vid(0xc)];
         let caps = vec![ProofCap::Zkvm, ProofCap::Dmap, ProofCap::Dmap];
-        let sel = select_validators(&ids, Some(&caps), true, 3, &[], &[], b"seed");
+        let sel = select_validators(&ids, Some(&caps), true, 3, &[], &[], &[], b"seed").unwrap();
         assert_eq!(sel.len(), 3);
     }
 
@@ -747,5 +1188,19 @@ mod tests {
         let total: u64 = breakdown.iter().map(|s| s.amount).sum();
         // Each slot = 1800. Total = 9000 = 90 bps. Exactly at aggregate cap.
         assert_eq!(total, 9000);
+    }
+}
+
+#[cfg(test)]
+mod ki55_recall_digest {
+    /// KI#55 — KAT computed in Python (`blake3(b"AXIOM_RECALL" + b"\x77"*32)`,
+    /// scratchpad kat.py), independent of this builder and of Nabla's verifier.
+    /// MUTATION (run 2026-10-02): tag byte `AXIOM_RECALL` → `AXIOM_RECALX` ⇒ red.
+    #[test]
+    fn recall_reservation_digest_kat() {
+        assert_eq!(
+            hex::encode(super::recall_reservation_digest(&[0x77; 32])),
+            "ba671c44d176bdc2de62c1092a2be9939d92c7d7e6f2a0662f7baa36d86dd4cc"
+        );
     }
 }

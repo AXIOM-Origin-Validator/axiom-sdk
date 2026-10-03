@@ -7,7 +7,7 @@
 //!   one allowed direct network protocol for the SDK)
 //!
 //! **Architectural invariant**: the SDK speaks UMP and writes to a
-//! maildir; transports (KIDDO/SMTP, HTTP /pop, future TCP-ANTIE etc.)
+//! maildir; transports (KIDDO/SMTP, future TCP-ANTIE etc.)
 //! live in the sibling crate `axiom-sdk-transports` and run as
 //! application-owned daemons. The only direct network call from this
 //! crate is to Nabla via [`TcpNablaTransport`]. See
@@ -31,6 +31,8 @@ pub use axiom_sdk_core::*;
 mod fs_storage;
 mod desktop_platform;
 mod tcp_nabla;
+// ⚠ VALIDATOR OPERATORS ONLY — see the module banner.
+pub mod validator_join;
 pub mod send;
 // Native-only producers stay in axiom-sdk (need Wallet + Nabla + Storage).
 pub use send::{send_retained, send_retained_pq, export_send_proof};
@@ -48,13 +50,17 @@ pub mod redeem;
 pub mod nabla;
 pub mod nabla_picker;
 pub mod registration;
+pub mod carrier_status;
 pub mod heal;
 pub mod cl1;
 pub mod cl5;
+pub mod ark_finalize;
+pub mod ark_trade;
 mod cl_common;
 pub mod runtime;
-pub mod tot_outbound;
-pub use runtime::{setup, ensure_setup, is_initialized, warm_jit, is_jit_warm};
+pub mod validator_avoid;
+pub use runtime::{setup, ensure_setup, is_initialized, warm_jit, is_jit_warm,
+    declare_carriers, declared_carriers, validator_table, ValidatorSource};
 pub mod discovery;
 pub mod sync_driver;
 pub mod fact_dump;

@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 axiom-sdk-core = { path = "../core" }
 axiom-sdk = { path = "../client" }
 axiom-sdk-transports = { path = "../transports" }
-axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a" }
+axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-d1e5cb67" }
 pyo3 = { version = "0.24", features = ["extension-module"] }
 hex = { workspace = true }
 ciborium = { workspace = true }
@@ -35,3 +35,5 @@ dev-mode = ["axiom-sdk/dev-mode"]
 # Fault-injection hooks for the soak harness + scar_consent_e2e.py
 # (AXIOM_CHAOS_* / AXIOM_OODS_INJECT env vars). See sdk/client Cargo.toml `chaos`.
 chaos = ["axiom-sdk/chaos"]
+# See sdk/client Cargo.toml `adversary-sim` — built into a SEPARATE test-only wheel.
+adversary-sim = ["axiom-sdk/adversary-sim"]

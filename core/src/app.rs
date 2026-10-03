@@ -194,9 +194,11 @@ impl App {
                  # initial smtp/pop3 host:port for new accounts). Fill these\n\
                  # in for cross-machine setups; leave commented for solo\n\
                  # loopback. The SDK itself does not open these sockets.\n\
-                 # smtp_host = axiom-dev.mooo.com\n\
+                 # The HOST is yours to choose — the name below is an RFC 2606\n\
+                 # documentation placeholder, not a service to connect to.\n\
+                 # smtp_host = mail.example.org\n\
                  # smtp_port = 2525\n\
-                 # pop3_host = axiom-dev.mooo.com\n\
+                 # pop3_host = mail.example.org\n\
                  # pop3_port = 2527\n",
                 dir = dir
             );

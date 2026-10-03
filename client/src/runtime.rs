@@ -39,7 +39,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axiom_dmap_vm::AvmInterpreter;
-use axiom_sdk_core::app::{App, TransportDefaults, ValidatorHint};
+use axiom_sdk_core::app::{App, ProofCap, TransportDefaults, ValidatorHint};
 use axiom_sdk_core::errors::{ErrorCode, SdkError, SdkResult};
 use axiom_sdk_core::hints::{CachedHint, ValidatorHintsCache};
 
@@ -95,7 +95,7 @@ pub struct Runtime {
     /// Runtime cache of validator hints learned from response
     /// payloads' `validator_hints` field (Lambda VSP + every other
     /// response per YP §27.5). Persisted to `<app_dir>/cache/
-    /// validator_hints.vsp` so the UI can render the live carrier
+    /// validator_hints.v2.vsp` so the UI can render the live carrier
     /// set per validator without re-polling on every launch.
     pub validator_hints: Mutex<ValidatorHintsCache>,
     /// Absolute path of the on-disk hints cache. Computed once at
@@ -113,9 +113,25 @@ pub struct Runtime {
     /// to constructing a fresh interpreter in that window, so behaviour
     /// is never worse than pre-pre-warm.
     pub avm: OnceLock<Arc<AvmInterpreter>>,
+    /// YPX-007 §9.5 / YP-SDK §5.1 (KI#125) — validators whose Core-signed ZKP
+    /// qualification record this process saw in a VSP reply AND verified
+    /// (`discovery::verified_zkp_qualification`). In memory; no expiry.
+    pub zkp_qualified: Mutex<std::collections::BTreeSet<[u8; 32]>>,
 }
 
 impl Runtime {
+    /// YP-SDK §5.1 (KI#125) — the `proof_caps` input of `select_validators`:
+    /// `Zkvm` ONLY for a validator with a verified qualification record; the
+    /// advertised seed/hint `proof_cap` string is informational. A fresh-slot
+    /// PREFERENCE (the selector partitions, never filters).
+    pub fn preferred_proof_cap(&self, id: &[u8; 32]) -> axiom_sdk_core::ProofCap {
+        if self.zkp_qualified.lock().unwrap_or_else(|p| p.into_inner()).contains(id) {
+            axiom_sdk_core::ProofCap::Zkvm
+        } else {
+            axiom_sdk_core::ProofCap::Dmap
+        }
+    }
+
     /// Validator UMP emails as a `Vec<String>`.
     pub fn validator_emails(&self) -> Vec<String> {
         self.validators
@@ -160,6 +176,65 @@ impl Runtime {
         self.validators.iter().find(|v| &v.validator_id == id)
     }
 
+    /// THE validator table — seed ∪ hints as ONE read-time view
+    /// (`AXIOM_DESIGN_CarrierBoundary.md` §4.1). What the SDK KNOWS about
+    /// every validator's carriers, so the application can decide which it
+    /// supports. Not a third file: `validators.list` stays what axiom-dist
+    /// published, the hint cache stays `cache/validator_hints.v2.vsp`.
+    ///
+    /// Precedence, AS BUILT:
+    /// * **P1 — seed wins on identity.** A seed-listed validator's id, key,
+    ///   proof cap, fee and carriers all come from the seed. A hint never
+    ///   changes them (an envelope is sealed to `ed25519_pk`; a hint that could
+    ///   re-key a seed validator would redirect every request meant for it).
+    /// * **P2 — hints only ADD validators the seed lacks.** The design asked
+    ///   for hint-added CARRIERS on seed validators "when signed by the
+    ///   validator they describe". Today's hint shape (`hints.rs::CachedHint`,
+    ///   YP §27.5 wire form) carries NO signature — a hint rides inside the
+    ///   RESPONDING validator's signed reply, which says nothing about the
+    ///   validator it describes. So, as built, hints add nothing to a seed
+    ///   validator at all; the seed refreshes every launch and carries every
+    ///   carrier the operator advertises. A signed self-hint is a protocol
+    ///   change and is recorded as such in the design's §8.
+    /// * **P3** — removal is the seed's job (wholesale replace on refresh);
+    ///   hints age out on the cache's own `observed_at` eviction.
+    ///
+    /// Hint-only rows carry `fee_rate_bps = 0` (the hint shape has no fee) and
+    /// an `ed25519_pk` that is unverified until `cross_check_vbc_keys` adopts
+    /// it from a Core-verified VBC — which is why `validator_triples()` (the
+    /// default CANDIDATE set) is still seed-only: a candidate needs a fee to
+    /// offer. `ValidatorSource` tells the reader which row is which.
+    pub fn validator_table(&self) -> Vec<(ValidatorHint, ValidatorSource)> {
+        let mut out: Vec<(ValidatorHint, ValidatorSource)> =
+            self.validators.iter().cloned().map(|v| (v, ValidatorSource::Seed)).collect();
+        let hints = self.validator_hints.lock().unwrap_or_else(|p| p.into_inner()).snapshot();
+        for c in hints {
+            let h = c.hint;
+            if self.validator_by_id(&h.validator_id).is_some() {
+                continue; // P1/P2: the seed already describes it
+            }
+            out.push((ValidatorHint {
+                name: h.name,
+                validator_id: h.validator_id,
+                ed25519_pk: h.ed25519_pk,
+                proof_cap: h.proof_cap.as_deref().and_then(|s| ProofCap::parse(s).ok()).unwrap_or(ProofCap::Dmap),
+                fee_rate_bps: 0,
+                carriers: h.carriers,
+            }, ValidatorSource::Hint));
+        }
+        out
+    }
+
+    /// Carrier URIs the table holds for `id` (`<scheme>:<addr>`, file order).
+    /// Empty when the validator is unknown to both seed and hints.
+    pub fn validator_carriers(&self, id: &[u8; 32]) -> Vec<String> {
+        self.validator_table()
+            .into_iter()
+            .find(|(v, _)| &v.validator_id == id)
+            .map(|(v, _)| v.carriers)
+            .unwrap_or_default()
+    }
+
     /// Look up a validator's Ed25519 pubkey by its UMP email address.
     /// Used by `build_email` to decide between `UmpEnvelope::Plain` and
     /// `Encrypted`: present ⇒ seal to that key, absent ⇒ Plain.  See
@@ -169,6 +244,36 @@ impl Runtime {
             .find(|v| v.email() == Some(email))
             .and_then(|v| v.ed25519_pk)
     }
+}
+
+/// Where a `validator_table()` row came from — the trust distinction the
+/// application must be able to see (§4.1 P1/P2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidatorSource {
+    /// `validators.list` — published by axiom-dist, authoritative on identity.
+    Seed,
+    /// `cache/validator_hints.v2.vsp` — relayed inside another validator's reply;
+    /// identity unverified until a Core-verified VBC confirms the key.
+    Hint,
+}
+
+/// Process-global `Runtime::validator_table()`. Empty before `setup()`.
+pub fn validator_table() -> Vec<(ValidatorHint, ValidatorSource)> {
+    RUNTIME.get().map(|r| r.validator_table()).unwrap_or_default()
+}
+
+/// Record a validator whose VSP qualification record verified (YPX-007 §9.5).
+/// No-op before `setup()`.
+pub fn note_zkp_qualified(validator_id: [u8; 32]) {
+    if let Some(r) = RUNTIME.get() {
+        r.zkp_qualified.lock().unwrap_or_else(|p| p.into_inner()).insert(validator_id);
+    }
+}
+
+/// Process-global `Runtime::validator_carriers()`. Empty before `setup()` —
+/// which `write_outbox_eml_for` reads as "write no sidecar".
+pub fn validator_carriers(id: &[u8; 32]) -> Vec<String> {
+    RUNTIME.get().map(|r| r.validator_carriers(id)).unwrap_or_default()
 }
 
 /// Free-function helper: process-global validator pubkey lookup.
@@ -285,7 +390,8 @@ pub fn setup(app_dir: &str) -> SdkResult<()> {
         std::path::PathBuf::from(format!("{}/nabla-nodes.list", app_dir)),
     );
 
-    let hints_cache_path = format!("{}/cache/validator_hints.vsp", app_dir);
+    // KI#173: v2 = CachedHint wraps Core's ValidatorHint; an old-layout file is never decoded.
+    let hints_cache_path = format!("{}/cache/validator_hints.v2.vsp", app_dir);
     let validator_hints = Mutex::new(ValidatorHintsCache::load(&storage, &hints_cache_path));
 
     let _ = RUNTIME.set(Runtime {
@@ -302,6 +408,7 @@ pub fn setup(app_dir: &str) -> SdkResult<()> {
         validator_hints,
         hints_cache_path,
         avm: OnceLock::new(),
+        zkp_qualified: Mutex::new(std::collections::BTreeSet::new()),
     });
     Ok(())
 }
@@ -482,77 +589,50 @@ pub fn local_core_id_or_zero() -> [u8; 32] {
 // Process-global ordered list of carrier scheme names ("tot",
 // "fatmama", "email") the wallet can use to reach validators. Drives
 // both per-validator dispatch AND witness-round validator selection:
-// `send::carrier_reachable_validators` keeps only validators that
-// advertise a carrier in this list, because a validator the wallet
-// can't deliver to can't witness.
+/// ── Declared carriers (2026-09-13, AXIOM_DESIGN_CarrierBoundary.md §4.2) ───
 //
-// Default: `["email"]`. Every validator has an `email:` carrier
-// (the universal reachability floor — `name@validator.tld` works
-// over any compliant SMTP). Dev-env (FATMAMA) and TOT deployments
-// override this via `set_carrier_preference(["fatmama"])` or
-// `set_carrier_preference(["tot"])` at process startup.
+// ⚠ THIS REPLACED `set_carrier_preference`. That was a PREFERENCE — an ordered
+// wish, defaulting to email, mirrored per wallet by the Mac app onto this one
+// process-global slot (so a wallet PAIR fought over it — KI#154). The owner's
+// ruling: the wallet has no carrier preference; the SDK provides no connection
+// method; the application decides what it can deliver.
 //
-// 2026-05-28: changed from `["fatmama"]` to `["email"]` per user
-// direction — fatmama is a dev-only SMTP listener, NOT something
-// the default SDK should target. A production wallet defaulting to
-// fatmama would never reach validators (FATMAMA only routes addresses
-// registered in its table). The dev soak harness and dev Mac wallet
-// set the preference explicitly.
-//
-// An empty list disables the filter entirely (back-compat for
-// tests / tooling that bypass `setup()`).
-//
-// Settable any time after process start (in particular: the Mac
-// Settings UI can call this on every reorder; the soak harness can
-// call it once at subprocess startup before any wallet.send).
+// What lives here now is a CAPABILITY: the carriers the application runs a
+// transport for, on this host. A SET, unordered. Not per wallet (a keypair has
+// no network position). NO DEFAULT — an application that has not declared
+// gets an error from the send path, not email. Email is mandatory for the
+// VALIDATOR (YP §27.5.2a), never for the client.
 
-static CARRIER_PREFERENCE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static DECLARED_CARRIERS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
-fn carrier_preference_slot() -> &'static Mutex<Vec<String>> {
-    CARRIER_PREFERENCE.get_or_init(|| Mutex::new(vec!["email".to_string()]))
+fn declared_carriers_slot() -> &'static Mutex<Vec<String>> {
+    DECLARED_CARRIERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Set the carrier preference for future witness rounds.
+/// Declare the carriers this application can DELIVER over — a per-host fact,
+/// set once by the application (the Mac wallet after its claim-time question;
+/// a harness at subprocess start). Scheme names are case-folded and
+/// de-duplicated; order carries no meaning. An empty declaration is accepted
+/// (it means "nothing yet") and makes every send fail with a clear error.
 ///
-/// `prefs` is an ordered list of scheme names (case-insensitive),
-/// highest priority first. Empty = default (email-only) behaviour.
-/// Takes effect on the next witness round; in-flight rounds keep
-/// the preference they already captured.
-///
-/// **Open-scheme design (2026-05-30):** scheme names are not
-/// gate-kept by the SDK. AXIOM is a permissionless protocol —
-/// anyone can publish a validator that advertises a brand-new
-/// transport scheme (`uncle`, `raven`, `pigeon`, whatever future
-/// developers invent), and the validators.list is the honest
-/// source of truth for what's actually available on the network.
-/// The client side simply expresses a priority order over scheme
-/// strings; the picker (`carrier_reachable_validators` in
-/// `send.rs`) filters validators by "do you advertise any
-/// pref-listed scheme?" If no validator advertises a given
-/// scheme, the witness round either falls through to a
-/// lower-priority pref or fails honestly — no silent
-/// allow-listing inside the SDK.
-///
-/// The only normalisation we apply is case-folding so the picker
-/// can match `validators.list` carriers (typically lowercase)
-/// against UI input regardless of how the operator typed it.
-pub fn set_carrier_preference(prefs: Vec<String>) -> SdkResult<()> {
-    let normalized: Vec<String> = prefs.iter().map(|p| p.to_lowercase()).collect();
-    let mut guard = carrier_preference_slot()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    *guard = normalized;
+/// Open-scheme: names are not gate-kept. A validator may advertise any
+/// scheme a developer invents; the seed/hints are the source of truth for
+/// what exists, and this declaration is the truth for what THIS app can move.
+pub fn declare_carriers(carriers: Vec<String>) -> SdkResult<()> {
+    let mut out: Vec<String> = Vec::new();
+    for c in carriers {
+        let c = c.trim().to_lowercase();
+        if !c.is_empty() && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    *declared_carriers_slot().lock().unwrap_or_else(|p| p.into_inner()) = out;
     Ok(())
 }
 
-/// Snapshot the current carrier preference. Returns an owned `Vec`
-/// so the caller never holds the internal lock. Empty list = no
-/// preference set (email-only default).
-pub fn get_carrier_preference() -> Vec<String> {
-    let guard = carrier_preference_slot()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    guard.clone()
+/// The declared set (owned snapshot). Empty = nothing declared.
+pub fn declared_carriers() -> Vec<String> {
+    declared_carriers_slot().lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
 // ── Nabla selection mode (KI#34 — receiver-side double-spend caution) ────
@@ -578,6 +658,72 @@ pub enum NablaSelectionMode {
     Secure,
     /// 3 fully random — trust nothing pre-supplied.
     Random,
+}
+
+// ── Client poll window (YP-SDK §4.6b) ────────────────────────────────────
+//
+// The per-hop wait is the ONLY clock in AXIOM that a client controls, and its
+// correct value depends entirely on the carrier: loopback FATMAMA answers in
+// milliseconds, a real mail provider takes tens of seconds on the RETURN leg
+// alone. Before this existed the value was a per-call parameter with a 60s
+// default and NOTHING ELSE — twenty call sites in the Python binding, each of
+// which had to remember.
+//
+// ⚠ MEASURED COST OF THAT, 2026-08-25: the soak passed a window at ONE call
+// site and silently took the default at fourteen others. Over real email it
+// produced 86 failures in 7 hours, every one its own give-up, while the mesh
+// answered in 24s. The inconsistency was invisible because a default is
+// invisible AT THE CALL SITE — nobody can see that the value is wrong when the
+// value isn't written down.
+//
+// Resolution order: explicit per-call argument > this client default > 60s.
+// The built-in stays 60 so a caller who sets nothing still gets a sane value.
+//
+// This is CLIENT POLICY, not protocol (CLAUDE.md §14). The protocol has no
+// timeout and tolerates arbitrary delay; nothing here decides validity. A
+// round abandoned by this clock stays resumable and a late reply still counts
+// (YP-SDK §4.6).
+
+/// The SDK's built-in per-hop wait when neither the caller nor the client
+/// sets one. Loopback-sized on purpose — see the note above.
+pub const DEFAULT_POLL_TIMEOUT_SECS: u64 = 60;
+
+static POLL_TIMEOUT_SECS: OnceLock<Mutex<Option<u64>>> = OnceLock::new();
+
+fn poll_timeout_slot() -> &'static Mutex<Option<u64>> {
+    POLL_TIMEOUT_SECS.get_or_init(|| Mutex::new(None))
+}
+
+/// Set this client's per-hop wait for every subsequent witness round.
+///
+/// Set it ONCE at startup for the network you are on — a browser or desktop
+/// wallet on a real mail provider wants tens of seconds to minutes; a test
+/// harness on loopback wants the default. `None` restores the built-in.
+///
+/// Takes effect on the next round; a round already in flight keeps the value
+/// it captured.
+///
+/// ⚠ A LONGER window costs throughput, not correctness: a genuinely dead
+/// validator stalls the hop for the full window instead of failing fast. That
+/// is the right trade — a premature give-up costs a resume round AND makes a
+/// healthy mesh look broken.
+pub fn set_poll_timeout_secs(secs: Option<u64>) {
+    if let Ok(mut g) = poll_timeout_slot().lock() {
+        *g = secs;
+    }
+}
+
+/// This client's configured per-hop wait, or `None` if unset.
+pub fn client_poll_timeout_secs() -> Option<u64> {
+    poll_timeout_slot().lock().ok().and_then(|g| *g)
+}
+
+/// Resolve the window for one call: explicit argument wins, then the client
+/// default, then the built-in. THE one place this decision is made.
+pub fn resolve_poll_timeout_secs(explicit: Option<u64>) -> u64 {
+    explicit
+        .or_else(client_poll_timeout_secs)
+        .unwrap_or(DEFAULT_POLL_TIMEOUT_SECS)
 }
 
 static NABLA_SELECTION_MODE: OnceLock<Mutex<NablaSelectionMode>> = OnceLock::new();
@@ -660,67 +806,27 @@ pub fn get_server_version() -> ServerVersionInfo {
 mod tests {
     use super::*;
 
-    /// All three carrier-preference tests mutate the same process-global
-    /// `CARRIER_PREFERENCE` slot. cargo test runs tests in parallel by
-    /// default; without serializing them the assertions race against
-    /// each other's writes (one test's `vec![]` becomes `["email"]` if
-    /// `carrier_preference_accepts_email_redundantly` interleaves at
-    /// just the wrong moment). Hold this mutex for the duration of each
-    /// test that touches `set_/get_carrier_preference`.
-    static CARRIER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Serialises the two tests that touch the process-global slot.
+    static DECLARE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn carrier_preference_round_trips() {
-        let _guard = CARRIER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let original = get_carrier_preference();
-
-        set_carrier_preference(vec!["TOT".to_string(), "fatmama".to_string()]).unwrap();
-        assert_eq!(
-            get_carrier_preference(),
-            vec!["tot".to_string(), "fatmama".to_string()],
-            "schemes must be normalized to lowercase, order preserved",
-        );
-
-        set_carrier_preference(vec![]).unwrap();
-        assert_eq!(get_carrier_preference(), Vec::<String>::new());
-
-        // Restore
-        let _ = set_carrier_preference(original);
+    fn declared_carriers_are_a_case_folded_deduplicated_set_with_no_default() {
+        let _g = DECLARE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let original = declared_carriers();
+        declare_carriers(vec![]).unwrap();
+        assert!(declared_carriers().is_empty(), "no default: nothing declared means nothing");
+        declare_carriers(vec!["Email".into(), " TOT ".into(), "email".into(), "".into()]).unwrap();
+        assert_eq!(declared_carriers(), vec!["email".to_string(), "tot".to_string()]);
+        let _ = declare_carriers(original);
     }
 
     #[test]
-    fn carrier_preference_accepts_email_redundantly() {
-        // Email is the implicit floor, but passing it in `prefs` is
-        // accepted (no-op semantically — the picker treats email as
-        // always-present at the bottom).
-        let _guard = CARRIER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let original = get_carrier_preference();
-        assert!(set_carrier_preference(vec!["email".to_string()]).is_ok());
-        let _ = set_carrier_preference(original);
-    }
-
-    #[test]
-    fn carrier_preference_accepts_any_scheme_string() {
-        // Open-scheme contract (2026-05-30): the SDK does not
-        // gate-keep scheme names. The validators.list is the
-        // honest source of truth for what's available; the
-        // client's preference is a priority order over arbitrary
-        // strings. If a scheme has no advertising validators, the
-        // witness round falls through to the next pref or fails
-        // honestly — no silent allow-listing.
-        let _guard = CARRIER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let original = get_carrier_preference();
-        assert!(set_carrier_preference(vec!["uncle".to_string()]).is_ok());
-        assert!(set_carrier_preference(vec!["raven".to_string()]).is_ok());
-        assert!(set_carrier_preference(
-            vec!["uncle".to_string(), "tot".to_string(),
-                 "email".to_string(), "experimental-new-scheme".to_string()]
-        ).is_ok());
-        // Case-folding still applies so the picker's lookup against
-        // validators.list (typically lowercase) is order-insensitive.
-        assert!(set_carrier_preference(vec!["UNCLE".to_string()]).is_ok());
-        assert_eq!(get_carrier_preference(), vec!["uncle".to_string()]);
-        let _ = set_carrier_preference(original);
+    fn declare_carriers_accepts_any_scheme_string() {
+        let _g = DECLARE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let original = declared_carriers();
+        assert!(declare_carriers(vec!["uncle".into(), "raven".into(), "experimental-new-scheme".into()]).is_ok());
+        assert_eq!(declared_carriers().len(), 3);
+        let _ = declare_carriers(original);
     }
 
     #[test]

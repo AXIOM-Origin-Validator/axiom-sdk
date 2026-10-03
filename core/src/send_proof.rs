@@ -149,7 +149,7 @@ pub fn verify_send_proof(
 /// the same way Core's consensus path does (`core/logic/src/validation.rs`
 /// prev-receipt VBC check):
 ///
-///   1. `verify_vbc_bundle_no_time` — walks the SPHINCS+ issuer chain all the way
+///   1. `verify_vbc_bundle_historical` — walks the SPHINCS+ issuer chain all the way
 ///      to the hardcoded genesis ROOT_AUTHORITY_PKS (self-contained, no clock, no
 ///      network). Post-quantum: SPHINCS+ + Dilithium, not Ed25519.
 ///   2. the witness's Ed25519 `validator_pk` MUST equal the VBC's signed
@@ -232,7 +232,7 @@ fn verify_send_proof_inner(
     }
     // (1b) EVERY-byte tamper-evidence: the content digest covers all fields,
     // including bytes INSIDE the embedded transaction_cbor / receipt_cbor blobs
-    // that the semantic checks never inspect (e.g. the transaction's owner_proof,
+    // that the semantic checks never inspect (e.g. the transaction's scar_passcode,
     // the receipt's produced_state_id). Any single-byte change anywhere — content
     // or the digest field itself — flips this check.
     let expected_digest = compute_bundle_digest(
@@ -264,17 +264,12 @@ fn verify_send_proof_inner(
     // (4) the witnessed commitment binds THIS tx's receiver + amount.
     //     Mirrors core/logic/src/validation.rs::compute_commitment_hash
     //     (AXIOM_WITNESS_V2) — the consensus source of truth.
-    let commitment = {
-        let mut h = blake3::Hasher::new();
-        h.update(b"AXIOM_WITNESS_V2");
-        h.update(&tx.consumed_state_id);
-        h.update(&tx.client_pk);
-        h.update(&tx.wallet_seq.to_le_bytes());
-        h.update(tx.receiver_wallet_id.as_bytes());
-        h.update(&tx.amount.to_le_bytes());
-        h.update(&tx.nonce.to_le_bytes());
-        *h.finalize().as_bytes()
-    };
+    let commitment = axiom_core_logic::compute::compute_commitment_hash(&tx);
+    // Pattern 1 sweep — ONE builder, owned by Core. This block used to
+    // re-assemble the preimage and said so ("Mirrors
+    // core/logic/src/validation.rs::compute_commitment_hash — the consensus
+    // source of truth"). A mirror of a signed value is a future divergence
+    // with a comment attached.
     if receipt.commitment_hash == [0u8; 32] {
         return Ok(mk(false, Some("zero commitment_hash".into())));
     }
@@ -316,7 +311,11 @@ fn verify_send_proof_inner(
                     ));
                 }
             };
-            if axiom_core_logic::vbc::verify_vbc_bundle_no_time(bundle).is_err() {
+            // §6b.5a — a witness bundle inside a receipt is past evidence:
+            // chain only, no stamp (ruled B, 2026-09-08). Same call as Core's
+            // `send_proof_verify.rs`; `_no_time` is the LIVE verifier and
+            // refused every pre-stamp receipt.
+            if axiom_core_logic::vbc::verify_vbc_bundle_historical(bundle, 0).is_err() {
                 return Ok(mk(
                     false,
                     Some("PQ verify: witness VBC chain does not verify to the genesis roots".into()),
@@ -337,7 +336,20 @@ fn verify_send_proof_inner(
             }
         }
     }
-    let need = (receipt.required_k as usize).max(3);
+    // YP §17.3.1.4 v2.19.0 (KI#150): the floor is max(required_k, 3). A receipt
+    // stamped BELOW the floor is refused, not floored — the ONLY artifact
+    // allowed under 3 is a k=0 Ark trade's anchor (both endpoints Ark; the
+    // receiver-as-witness floor of 1, YPX-010 §11).
+    let is_ark_anchor = axiom_core_logic::wallet_id::both_endpoints_ark(
+        &tx.sender_wallet_id, &tx.receiver_wallet_id,
+    );
+    if (receipt.required_k as usize) < 3 && !is_ark_anchor {
+        return Ok(mk(
+            false,
+            Some(format!("receipt.required_k {} is below the tier floor", receipt.required_k)),
+        ));
+    }
+    let need = (receipt.required_k as usize).max(if is_ark_anchor { 1 } else { 3 });
     if receipt.witness_sigs.len() < need {
         return Ok(mk(
             false,
@@ -424,6 +436,8 @@ fn strip_receipt_for_proof(
         // Bound into receipt_commitment — must survive the strip or the
         // offline verifier's recompute diverges.
         oods_flag: full.oods_flag,
+        confidence_index: full.confidence_index.clone(), // commitment-bound; must survive the strip
+        sender_state: full.sender_state, // §32.3 — commitment-bound; must survive the strip
         fact_proof: None, // zkVM receipt — not bound by receipt_commitment, not verified here
         witness_sigs: full
             .witness_sigs
@@ -1062,7 +1076,9 @@ mod tests {
         };
         let state_hash = [1u8; 32];
         let receipt = Receipt {
+            sender_state: None,
             oods_flag: None,
+            confidence_index: None,
             txid,
             state_hash,
             produced_state_id: [2u8; 32],
@@ -1077,7 +1093,7 @@ mod tests {
             fact_proof: None,
             required_k: 3,
             receipt_commitment: axiom_core_logic::compute::compute_receipt_commitment(
-                &txid, &state_hash, tx.wallet_seq, &commitment, tx.epoch, false, None,
+                &txid, &state_hash, tx.wallet_seq, &commitment, tx.epoch, false, None, None, None,
             ),
             fee_breakdown: Vec::new(),
             is_dev_class: false,

@@ -37,7 +37,6 @@ mod cl1_inputs;
 mod platform;
 mod storage;
 mod transport;
-mod vsp;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -174,6 +173,67 @@ impl Wallet {
 
     /// Persist and release the lock. The handle becomes unusable afterwards.
     #[wasm_bindgen]
+    /// §5.2.3 — arm a SUBSIDY STAKE CLAIM for the next genesis claim.
+    ///
+    /// `tier`: **2 = Foundation**, **3 = Bootstrap**, **0 = an ordinary genesis
+    /// airdrop** (the default, and what every normal wallet uses).
+    ///
+    /// ⚠ **THE WALLET CLIENT IS A WALLET CLIENT** (the owner, 2026-09-07). This does
+    /// NOT make the wallet a validator and touches no validator machinery: there
+    /// is no certificate request here and none is possible from a browser. It
+    /// arms the CLAIM only. An operator claims the stake in their wallet, then
+    /// copies that wallet to the validator box — the binding happens there.
+    ///
+    /// What the claim does: credits the tier's stake amount from the pool and
+    /// STAMPS THE LOCK. The money arrives and then cannot move — the wallet can
+    /// still RECEIVE, but cannot send or redeem until the deadline passes
+    /// (§5.2.2c, proven live 2026-09-06/07). Show the user that before they
+    /// confirm; it is not reversible and it is not a normal airdrop.
+    ///
+    /// Cleared with `tier = 0`. Core rejects a tier that disagrees with the claim
+    /// amount, so a stale value cannot silently draw from the wrong pool.
+    #[wasm_bindgen(js_name = setStakeClaimTier)]
+    pub fn set_stake_claim_tier(&mut self, tier: u8) -> Result<(), JsValue> {
+        if !matches!(tier, 0 | 2 | 3) {
+            return Err(JsValue::from_str(
+                "stake claim tier must be 0 (ordinary airdrop), 2 (Foundation) or 3 (Bootstrap)",
+            ));
+        }
+        let arg = if tier == 0 { None } else { Some(tier) };
+        self.map_mut(|w| w.set_stake_claim_pending(arg), |w| w.set_stake_claim_pending(arg))?;
+        Ok(())
+    }
+
+    /// The subsidy tier currently armed (0 = none). Lets the UI show what a
+    /// confirm button is about to do.
+    #[wasm_bindgen(js_name = stakeClaimTier)]
+    pub fn stake_claim_tier(&self) -> Result<u8, JsValue> {
+        self.map(|w| w.stake_claim_pending().unwrap_or(0),
+                 |w| w.stake_claim_pending().unwrap_or(0))
+    }
+
+    /// The stake lock, for display: `{ hibernationUntil, wallClockLock, locked }`.
+    ///
+    /// `locked` is what a UI should gate on. `hibernationUntil` is THE deadline
+    /// (Core enforces it against the attested tick and it is always the later of
+    /// the two); `wallClockLock` is its human-readable face — a calendar date an
+    /// operator can actually read, which is the whole reason it exists.
+    #[wasm_bindgen(js_name = stakeLock)]
+    pub fn stake_lock(&self) -> Result<JsValue, JsValue> {
+        let (hib, wcl) = self.map(
+            |w| (w.hibernation_until(), w.wall_clock_lock()),
+            |w| (w.hibernation_until(), w.wall_clock_lock()),
+        )?;
+        let o = js_sys::Object::new();
+        let set = |k: &str, v: JsValue| {
+            let _ = js_sys::Reflect::set(&o, &JsValue::from_str(k), &v);
+        };
+        set("hibernationUntil", JsValue::from_f64(hib as f64));
+        set("wallClockLock", JsValue::from_f64(wcl as f64));
+        set("locked", JsValue::from_bool(hib != 0 || wcl != 0));
+        Ok(o.into())
+    }
+
     pub fn close(&mut self) -> Result<(), JsValue> {
         match self.inner.take() {
             Some(WalletInner::Mem(w)) => w.close().map_err(sdk_to_js),
@@ -215,6 +275,51 @@ impl Wallet {
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, JsValue> {
         self.map(|w| w.sign(message), |w| w.sign(message))?
             .map_err(sdk_to_js)
+    }
+
+    /// §6b — build the signed `RegisterVbcRequest` bytes for the operator's
+    /// certificate bundle file bytes (`vbc-bundle.cbor`, ValidatorJoin §6b.12), from
+    /// THIS wallet's own view of itself. The browser
+    /// ships the bytes over `transport.nablaTcp(addr, bytes)` (it cannot block
+    /// on IO here) and hands the reply to `applyRegisterVbcResponse`.
+    /// Refuses when this wallet is not the certificate's stake wallet.
+    #[wasm_bindgen(js_name = buildRegisterVbcRequest)]
+    pub fn build_register_vbc_request(&self, bundle_cbor: &[u8]) -> Result<Vec<u8>, JsValue> {
+        // ForkSettlement R42: the WHOLE bundle rides (supporting chain included).
+        let bundle = axiom_sdk_core::validator_join::vbc_bundle_from_cbor(bundle_cbor).map_err(sdk_to_js)?;
+        let address = self.map(|w| w.address(), |w| w.address())?.map_err(sdk_to_js)?;
+        let pk = self.map(|w| w.public_key().to_vec(), |w| w.public_key().to_vec())?;
+        let (bal, hib, wcl, ece, seq, floor, fmt) = self.map(
+            |w| (w.balance(), w.hibernation_until(), w.wall_clock_lock(), w.emission_claimed_epoch(),
+                 w.wallet_seq(), w.stake_floor_until(), w.wallet_format()),
+            |w| (w.balance(), w.hibernation_until(), w.wall_clock_lock(), w.emission_claimed_epoch(),
+                 w.wallet_seq(), w.stake_floor_until(), w.wallet_format()),
+        )?;
+        // ValidatorJoin §6b.13 — the head's floor, by the one shared rule.
+        let floor = axiom_sdk_core::validator_join::declared_stake_floor_for_register(
+            &bundle.target_vbc, &pk, seq, floor,
+        );
+        let sign = |payload: &[u8]| -> axiom_sdk_core::SdkResult<Vec<u8>> {
+            match self.inner.as_ref() {
+                Some(WalletInner::Mem(w)) => w.sign(payload),
+                Some(WalletInner::Js(w)) => w.sign(payload),
+                None => Err(axiom_sdk_core::SdkError::fatal(
+                    axiom_sdk_core::errors::ErrorCode::InternalError, "wallet already closed".to_string())),
+            }
+        };
+        axiom_sdk_core::validator_join::build_register_vbc_request(
+            &bundle, &pk, &address, bal, hib, wcl, ece, floor, fmt, sign,
+        ).map_err(sdk_to_js)
+    }
+
+    /// §6b — apply Nabla's reply to the certificate: on OK returns the bundle with its
+    /// target STAMPED (verified under Core's rules first), as `vbc-bundle.cbor` bytes; a
+    /// refusal throws with Nabla's status and reason verbatim.
+    #[wasm_bindgen(js_name = applyRegisterVbcResponse)]
+    pub fn apply_register_vbc_response(&self, bundle_cbor: &[u8], response: &[u8]) -> Result<Vec<u8>, JsValue> {
+        let mut bundle = axiom_sdk_core::validator_join::vbc_bundle_from_cbor(bundle_cbor).map_err(sdk_to_js)?;
+        bundle.target_vbc = axiom_sdk_core::validator_join::apply_register_vbc_response(&bundle.target_vbc, response).map_err(sdk_to_js)?;
+        axiom_sdk_core::validator_join::vbc_bundle_to_cbor(&bundle).map_err(sdk_to_js)
     }
 
     /// Wallet info as a plain JS object: `{name, address, addresses, email,
@@ -310,16 +415,19 @@ impl Wallet {
         serde_wasm_bindgen::to_value(&views).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    /// Query a Nabla node for a transaction's attestation.
+    /// Query Nabla for a transaction's attestation.
     ///
-    /// Tries each address in turn and resolves with the first successful
-    /// JSON response (parsed). Resolves with `null` if every address
-    /// fails or returns non-JSON bytes. The Wallet itself is not read
-    /// or written — this method is on the handle for JS-API symmetry
-    /// with desktop.
+    /// `addresses` are Nabla TCP `host:port` addresses. Each is asked in turn
+    /// with a TCP-CBOR `QueryTxidRequest`, carried through TOT's
+    /// `/nabla/<n>` tunnel (Nabla refuses functional HTTP). Resolves with the
+    /// first `QueryTxidResponse` as a JS object (byte fields are number
+    /// arrays), or `null` if no node answered with one. The response is
+    /// UNVERIFIED — its Nabla signature is Core's to check. The Wallet itself
+    /// is not read or written; this method is on the handle for JS-API
+    /// symmetry with desktop.
     ///
-    /// `transport` must implement the [`JsAsyncTransport`] interface.
-    /// See [`crate::transport`] for the JS-side shape.
+    /// `transport` must implement the [`JsAsyncTransport`] interface
+    /// (`nablaTcp`). See [`crate::transport`] for the JS-side shape.
     #[wasm_bindgen(js_name = nablaQueryTxid)]
     pub fn nabla_query_txid(
         &self,
@@ -336,17 +444,22 @@ impl Wallet {
                     .ok_or_else(|| JsValue::from_str("addresses must be string[]"))?,
             );
         }
+        let txid: [u8; 32] = hex::decode(&txid_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| JsValue::from_str("txid_hex must be 64 hex chars (32 bytes)"))?;
         Ok(wasm_bindgen_futures::future_to_promise(async move {
             let t = JsAsyncTransport::new(transport);
             let platform = WebPlatform::new();
-            let mut machine = NablaQueryTxidMachine::new(addrs, txid_hex);
-            let body = run_async(&mut machine, &t, &platform)
+            let mut machine = NablaQueryTxidMachine::new(addrs, txid);
+            let resp = run_async(&mut machine, &t, &platform)
                 .await
                 .map_err(sdk_to_js)?;
-            let parsed = body
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .and_then(|v| serde_wasm_bindgen::to_value(&v).ok());
-            Ok(parsed.unwrap_or(JsValue::NULL))
+            match resp {
+                Some(r) => serde_wasm_bindgen::to_value(&r)
+                    .map_err(|e| JsValue::from_str(&e.to_string())),
+                None => Ok(JsValue::NULL),
+            }
         }))
     }
 
@@ -366,6 +479,35 @@ impl Wallet {
             })
             .collect();
         serde_wasm_bindgen::to_value(&views).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// The cheque id of an outstanding interrupted redeem, or null (YP-SDK
+    /// §4.6a). While set, send() refuses and redeem() accepts ONLY this cheque
+    /// — the retry IS the recovery. Surfaced so the UI can name the blocking
+    /// cheque instead of showing an opaque refusal.
+    ///
+    /// NOTE (phase-2 dependency): the browser's RedeemMachine does not yet
+    /// WRITE this marker on a no-chain failure — the receive-half lands with
+    /// the machine rebuild. Until then this reads markers written by a shared
+    /// native wallet, and diagnose() carries the same fact as an action.
+    #[wasm_bindgen(js_name = pendingRedeemChequeId)]
+    pub fn pending_redeem_cheque_id(&self) -> Result<Option<String>, JsValue> {
+        self.map(
+            |w| Ok(read_pending_redeem_marker(w)),
+            |w| Ok(read_pending_redeem_marker(w)),
+        )?.map_err(sdk_to_js)
+    }
+
+    /// Abandon an outstanding interrupted redeem (§14 — user-initiated only).
+    /// The guard must not be a terminal state: a wallet is unrecoverable ONLY
+    /// if BANNED. Value-safe (the cheque stays redeemable); forfeits only the
+    /// adoption bookkeeping, so the UI offers it strictly as the last resort.
+    #[wasm_bindgen(js_name = discardPendingRedeem)]
+    pub fn discard_pending_redeem(&mut self) -> Result<(), JsValue> {
+        self.map_mut(
+            |w| { clear_pending_redeem_marker(w); Ok(()) },
+            |w| { clear_pending_redeem_marker(w); Ok(()) },
+        )?.map_err(sdk_to_js)
     }
 
     /// Transaction history (newest first). `limit` = 0 for all. Pure local
@@ -465,7 +607,8 @@ impl Wallet {
     /// the `&mut self` borrow that a browser `Promise` can't hold.
     ///
     /// `params` is `{ amount, reference, offeredFee, validators: [{validatorId
-    /// (hex), email}], k, inboxNew, inboxCur, pollIntervalMs, pollMaxRounds }`.
+    /// (hex), email}], inboxNew, inboxCur, pollIntervalMs, pollMaxRounds }`
+    /// (no `k` — derived from the wallet's own address, KI#150).
     /// `amount` / `offeredFee` are BigInt.
     #[wasm_bindgen(js_name = claimGenesisFund)]
     pub fn claim_genesis_fund(
@@ -476,9 +619,6 @@ impl Wallet {
     ) -> Result<js_sys::Promise, JsValue> {
         let p: GenesisParams = serde_wasm_bindgen::from_value(params)
             .map_err(|e| JsValue::from_str(&format!("claimGenesisFund: bad params: {e}")))?;
-        if p.k == 0 || p.validators.len() < p.k {
-            return Err(JsValue::from_str("claimGenesisFund: fewer validators than k"));
-        }
 
         let mut validators = Vec::with_capacity(p.validators.len());
         for v in &p.validators {
@@ -498,8 +638,50 @@ impl Wallet {
         let private_key = self.map(|w| w.private_key().to_vec(), |w| w.private_key().to_vec())?;
         let public_key = self.map(|w| w.public_key().to_vec(), |w| w.public_key().to_vec())?;
         let address = self.map(|w| w.address(), |w| w.address())?.map_err(sdk_to_js)?;
+        // YP §17.3.1.4 v2.19.0 (KI#150): the claim round is sized at the
+        // wallet's OWN tier (floor 3), derived — JS supplies no k.
+        let k = axiom_sdk_core::own_round_k(&address);
+        if p.validators.len() < k {
+            return Err(JsValue::from_str("claimGenesisFund: fewer validators than k"));
+        }
+
+        // §5.2.2c KI#132 — the state this registration will announce. Read from
+        // the SAME wallet the round commits, so an honest browser wallet always
+        // matches its own k-signed receipt.state_hash; Nabla recomputes and
+        // refuses a mismatch. The balance is the wallet's own, UNCHANGED by the
+        // claim's send (YP §17.11.2 step 3, KI#251) — ~~the claim's CREDITED
+        // balance, `genesis_claim_declared_balance` (§9m)~~, deleted with the
+        // send-side credit it mirrored.
+        let declared_balance = self.map(|w| w.balance(), |w| w.balance())?;
+        // (No declared hibernation: the machine declares the one the claim
+        // PRODUCES — Core's `produced_hibernation_until` — and reports it on
+        // the outcome for `commitGenesisFund`, as the native path does.)
+        let declared_wall_clock_lock =
+            self.map(|w| w.wall_clock_lock(), |w| w.wall_clock_lock())?;
+        let declared_emission_claimed_epoch = // §4.2a — the sixth anchored field
+            self.map(|w| w.emission_claimed_epoch(), |w| w.emission_claimed_epoch())?;
+        // ValidatorJoin §6b.13 — the floor and format block ride with the epoch.
+        let declared_stake_floor_until = self.map(|w| w.stake_floor_until(), |w| w.stake_floor_until())?;
+        let declared_wallet_format = self.map(|w| w.wallet_format(), |w| w.wallet_format())?;
+
+        // §5.2.3 — the subsidy tier this claim is for, taken from wallet state
+        // exactly as the native path does (`take_stake_claim_pending`). 0 = an
+        // ordinary genesis airdrop; 2 = Foundation, 3 = Bootstrap. It MUST reach
+        // the fact-confirm leg or the pool grant silently no-ops while the
+        // transaction succeeds — the failure `fact_confirm.rs` predicted in
+        // writing for exactly this browser path.
+        let stake_claim_tier = self.map(
+            |w| w.stake_claim_pending().unwrap_or(0),
+            |w| w.stake_claim_pending().unwrap_or(0),
+        )?;
 
         let cfg = GenesisClaimConfig {
+            stake_claim_tier,
+            declared_balance,
+            declared_wall_clock_lock,
+            declared_emission_claimed_epoch,
+            declared_stake_floor_until,
+            declared_wallet_format,
             private_key,
             public_key,
             address,
@@ -508,7 +690,7 @@ impl Wallet {
             offered_fee: p.offered_fee,
             core_id,
             validators,
-            k: p.k,
+            k,
             inbox_new: p.inbox_new,
             inbox_cur: p.inbox_cur,
             poll_interval_ms: p.poll_interval_ms,
@@ -529,18 +711,28 @@ impl Wallet {
     ///
     /// Advances wallet state with the [`Wallet::claim_genesis_fund`] outcome:
     /// `produced_state_id`, balance 0 (credited at redeem), wallet_seq 1, the
-    /// receipt + FACT chain. Atomic via `commit_protocol_transition`, then
-    /// persists. After this, register the txid with Nabla and redeem the
-    /// cheque bundle (the normal receive/redeem path).
+    /// receipt + FACT chain, and `producedHibernationUntil` — the §5.2.2c stake
+    /// lock window a tier-2/3 claim's state carries (0 for an airdrop). Atomic
+    /// via `commit_protocol_transition`, then persists. After this, register
+    /// the txid with Nabla and redeem the cheque bundle (the normal
+    /// receive/redeem path).
+    ///
+    /// ⚠ The hibernation was NOT committed before 2026-10-02: the browser wallet
+    /// kept its pre-round value (0), so a stake-claimed state disagreed with the
+    /// k-signed receipt — the native path's 2026-09-06 failure
+    /// (E_STAKE_LOCK_TIME_DISAGREEMENT at the redeem). `produced_hibernation_until`
+    /// is REQUIRED (a stale page passing three arguments fails loudly).
     #[wasm_bindgen(js_name = commitGenesisFund)]
     pub fn commit_genesis_fund(
         &mut self,
         produced_state_id: &[u8],
         receipt_cbor: &[u8],
         fact_chain_cbor: &[u8],
+        produced_hibernation_until: u64,
     ) -> Result<(), JsValue> {
         self.map_mut(
             |w| {
+                w.set_hibernation_until(produced_hibernation_until);
                 w.commit_protocol_transition(
                     produced_state_id.to_vec(),
                     0,
@@ -550,6 +742,7 @@ impl Wallet {
                 )
             },
             |w| {
+                w.set_hibernation_until(produced_hibernation_until);
                 w.commit_protocol_transition(
                     produced_state_id.to_vec(),
                     0,
@@ -589,9 +782,6 @@ impl Wallet {
     ) -> Result<js_sys::Promise, JsValue> {
         let p: RedeemParams = serde_wasm_bindgen::from_value(params)
             .map_err(|e| JsValue::from_str(&format!("redeemFund: bad params: {e}")))?;
-        if p.k == 0 || p.validators.len() < p.k {
-            return Err(JsValue::from_str("redeemFund: fewer validators than k"));
-        }
         let mut validators = Vec::with_capacity(p.validators.len());
         for v in &p.validators {
             let id: [u8; 32] = hex::decode(&v.validator_id)
@@ -606,11 +796,49 @@ impl Wallet {
         // Load bundle + receiver state synchronously (the future can't borrow
         // self). redeem_inputs is generic over the wallet's Storage/Platform.
         let inp = self.map(|w| redeem_inputs(w, &safe_id), |w| redeem_inputs(w, &safe_id))??;
+        // YP §17.3.1.4 v2.19.0 (KI#150): the round's k is the CHEQUE's
+        // (`redeem_inputs` derives it with the shared builder) — JS supplies no k.
+        let k = inp.k;
+        if p.validators.len() < k {
+            return Err(JsValue::from_str("redeemFund: fewer validators than k"));
+        }
         // YPX-020: thread the receiver's current hibernation lock into CL5 so
         // §15 re-derives the anchor and Core rejects a redeem while hibernating.
         let current_hibernation = self.map(|w| w.hibernation_until(), |w| w.hibernation_until())?;
+        let current_wall_clock_lock = self.map(|w| w.wall_clock_lock(), |w| w.wall_clock_lock())?;
+        let current_emission_claimed_epoch = // §4.2a — the sixth anchored field
+            self.map(|w| w.emission_claimed_epoch(), |w| w.emission_claimed_epoch())?;
+        // ValidatorJoin §6b.13 — the floor and format block ride with the epoch.
+        let current_stake_floor_until = self.map(|w| w.stake_floor_until(), |w| w.stake_floor_until())?;
+        let current_wallet_format = self.map(|w| w.wallet_format(), |w| w.wallet_format())?;
+
+        // §5.2.2c KI#132 — the state this registration will announce. Read from
+        // the SAME wallet the round commits, so an honest browser wallet always
+        // matches its own k-signed receipt.state_hash; Nabla recomputes and
+        // refuses a mismatch.
+        let declared_balance = self.map(|w| w.balance(), |w| w.balance())?;
+        let declared_hibernation_until =
+            self.map(|w| w.hibernation_until(), |w| w.hibernation_until())?;
+        let declared_wall_clock_lock =
+            self.map(|w| w.wall_clock_lock(), |w| w.wall_clock_lock())?;
+        // (§4.2a: this redeem declares the mark it carries via `current_emission_claimed_epoch`.)
+
+        // §5.2.3 — the subsidy tier this claim is for, taken from wallet state
+        // exactly as the native path does (`take_stake_claim_pending`). 0 = an
+        // ordinary genesis airdrop; 2 = Foundation, 3 = Bootstrap. It MUST reach
+        // the fact-confirm leg or the pool grant silently no-ops while the
+        // transaction succeeds — the failure `fact_confirm.rs` predicted in
+        // writing for exactly this browser path.
+        let stake_claim_tier = self.map(
+            |w| w.stake_claim_pending().unwrap_or(0),
+            |w| w.stake_claim_pending().unwrap_or(0),
+        )?;
 
         let cfg = RedeemConfig {
+            stake_claim_tier,
+            declared_balance,
+            declared_hibernation_until,
+            declared_wall_clock_lock,
             private_key: inp.private_key,
             public_key: inp.public_key,
             address: inp.address,
@@ -618,12 +846,17 @@ impl Wallet {
             current_wallet_seq: inp.current_wallet_seq,
             current_state_id: inp.current_state_id,
             current_hibernation,
+            current_wall_clock_lock,
+            current_emission_claimed_epoch,
+            current_stake_floor_until,
+            current_wallet_format,
             cheque_bundle_cbor: inp.bundle_cbor,
             txid: inp.txid,
             cheque_amount: inp.amount,
+            cheque_origin: inp.cheque_origin,
             receiver_fact_chain_cbor: inp.receiver_fact_chain_cbor,
             validators,
-            k: p.k,
+            k,
             core_id,
             is_dev_class: inp.is_dev_class,
             nabla_tcp_addresses: p.nabla_tcp_addresses,
@@ -639,6 +872,15 @@ impl Wallet {
                 |w| w.last_oods_attestation().and_then(|b| ciborium::from_reader(b).ok()),
                 |w| w.last_oods_attestation().and_then(|b| ciborium::from_reader(b).ok()),
             )?,
+            // Fable review 2026-10-01 F-1(b) (S1/S3): the wallet's last k-signed
+            // receipt, typed — none for a first-time receiver. A stored receipt
+            // that does not decode is an error, never a silent "first-time".
+            prev_receipts: match self.map(|w| w.last_receipt().map(|b| b.to_vec()),
+                                          |w| w.last_receipt().map(|b| b.to_vec()))? {
+                Some(b) => alloc::vec![ciborium::from_reader(b.as_slice())
+                    .map_err(|e| JsValue::from_str(&format!("redeemFund: last_receipt decode: {e}")))?],
+                None => Vec::new(),
+            },
         };
 
         match self.inner.as_ref() {
@@ -709,9 +951,6 @@ impl Wallet {
     ) -> Result<js_sys::Promise, JsValue> {
         let p: RedeemParams = serde_wasm_bindgen::from_value(params)
             .map_err(|e| JsValue::from_str(&format!("sendFund: bad params: {e}")))?;
-        if p.k == 0 || p.validators.len() < p.k {
-            return Err(JsValue::from_str("sendFund: fewer validators than k"));
-        }
         let mut validators = Vec::with_capacity(p.validators.len());
         for v in &p.validators {
             let id: [u8; 32] = hex::decode(&v.validator_id)
@@ -762,13 +1001,50 @@ impl Wallet {
             }
         };
 
+        // YP §17.3.1.4 v2.19.0 (KI#150): k is the RECEIVER address's tier
+        // (charge → sender's tier), same builder as native send(); a tierless
+        // receiver (BURN/DEED) is witnessed at the sender's own tier. JS
+        // supplies no k.
+        let k = axiom_sdk_core::send_round_k(&to, &inp.sender_address)
+            .unwrap_or_else(|| axiom_sdk_core::own_round_k(&inp.sender_address));
+        if p.validators.len() < k {
+            return Err(JsValue::from_str("sendFund: fewer validators than k"));
+        }
+
         // YPX-021 §8.2: carry the wallet's cached OODS reading (captured from
         // prior RegisterAcks) — mirror of native "the NEXT send carries it".
         let send_oods = self.map(
             |w| w.last_oods_attestation().and_then(|b| ciborium::from_reader(b).ok()),
             |w| w.last_oods_attestation().and_then(|b| ciborium::from_reader(b).ok()),
         )?;
+        // §9m — the W7e held receives: the ONE signal that lets an unvouched
+        // inherited origin proceed to the consent gate (else the sweep waits).
+        let provenance_held = self.map(
+            |w| w.provenance_held().map(|h| h.to_vec()),
+            |w| w.provenance_held().map(|h| h.to_vec()),
+        )?;
+        // §5.2.2c KI#132 — the state this registration will announce. Read from
+        // the SAME wallet the round commits, so an honest browser wallet always
+        // matches its own k-signed receipt.state_hash; Nabla recomputes and
+        // refuses a mismatch.
+        let declared_balance = self.map(|w| w.balance(), |w| w.balance())?;
+        let declared_hibernation_until =
+            self.map(|w| w.hibernation_until(), |w| w.hibernation_until())?;
+        let declared_wall_clock_lock =
+            self.map(|w| w.wall_clock_lock(), |w| w.wall_clock_lock())?;
+        let declared_emission_claimed_epoch = // §4.2a — the sixth anchored field
+            self.map(|w| w.emission_claimed_epoch(), |w| w.emission_claimed_epoch())?;
+        // ValidatorJoin §6b.13 — the floor and format block ride with the epoch.
+        let declared_stake_floor_until = self.map(|w| w.stake_floor_until(), |w| w.stake_floor_until())?;
+        let declared_wallet_format = self.map(|w| w.wallet_format(), |w| w.wallet_format())?;
+
         let cfg = SendConfig {
+            declared_balance,
+            declared_hibernation_until,
+            declared_wall_clock_lock,
+            declared_emission_claimed_epoch,
+            declared_stake_floor_until,
+            declared_wallet_format,
             oods_attestation: send_oods,
             private_key: inp.private_key,
             public_key: inp.public_key,
@@ -784,8 +1060,9 @@ impl Wallet {
             current_state_id: inp.current_state_id,
             last_receipt_cbor: inp.last_receipt_cbor,
             fact_chain_cbor: inp.fact_chain_cbor,
+            fact_certificates: inp.fact_certificates,
             validators,
-            k: p.k,
+            k,
             blacklist: inp.blacklist,
             nabla_tcp_addresses: p.nabla_tcp_addresses,
             inbox_new: p.inbox_new,
@@ -796,6 +1073,7 @@ impl Wallet {
             scar_pending_path: sp_path,
             scar_retry: scar_retry.clone(),
             resume: None,
+            provenance_held,
         };
 
         match self.inner.as_ref() {
@@ -930,7 +1208,7 @@ impl Wallet {
     /// the SAME outcome shape as `sendFund` — pass it to [`Wallet::commit_send`].
     /// Errors with `WalletStateStale` if the wallet moved since the interruption
     /// (the round is discarded; nothing from it was committed). `params` is the
-    /// same shape `sendFund` takes (validators, k, nablaTcpAddresses, inbox
+    /// same shape `sendFund` takes (validators, nablaTcpAddresses, inbox
     /// paths, poll settings); the recipient / amount / reference come from the
     /// persisted round.
     #[wasm_bindgen(js_name = resumeSend)]
@@ -964,9 +1242,6 @@ impl Wallet {
 
         let p: RedeemParams = serde_wasm_bindgen::from_value(params)
             .map_err(|e| JsValue::from_str(&format!("resumeSend: bad params: {e}")))?;
-        if p.k == 0 || p.validators.len() < p.k {
-            return Err(JsValue::from_str("resumeSend: fewer validators than k"));
-        }
         let mut validators = Vec::with_capacity(p.validators.len());
         for v in &p.validators {
             let id: [u8; 32] = hex::decode(&v.validator_id)
@@ -977,6 +1252,13 @@ impl Wallet {
         }
         let core_id = avm::core_id().map_err(|e| JsValue::from_str(&e))?;
         let inp = self.map(|w| send_inputs(w), |w| send_inputs(w))??;
+        // YP §17.3.1.4 v2.19.0 (KI#150): the resumed round's k is the persisted
+        // RECEIVER's tier — same builder as `sendFund`; JS supplies no k.
+        let k = axiom_sdk_core::send_round_k(&round.to, &inp.sender_address)
+            .unwrap_or_else(|| axiom_sdk_core::own_round_k(&inp.sender_address));
+        if p.validators.len() < k {
+            return Err(JsValue::from_str("resumeSend: fewer validators than k"));
+        }
         let pr_path = self.map(|w| pending_round_path(w.dir()), |w| pending_round_path(w.dir()))?;
         let sp_path = self.map(|w| scar_pending_path(w.dir()), |w| scar_pending_path(w.dir()))?;
         // A resume continues an interrupted round — never a scar re-initiation.
@@ -985,7 +1267,32 @@ impl Wallet {
             |w| w.last_oods_attestation().and_then(|b| ciborium::from_reader(b).ok()),
             |w| w.last_oods_attestation().and_then(|b| ciborium::from_reader(b).ok()),
         )?;
+        // §9m — the W7e held receives: the ONE signal that lets an unvouched
+        // inherited origin proceed to the consent gate (else the sweep waits).
+        let provenance_held = self.map(
+            |w| w.provenance_held().map(|h| h.to_vec()),
+            |w| w.provenance_held().map(|h| h.to_vec()),
+        )?;
+        // §5.2.2c KI#132 — the state this registration announces (see the sibling
+        // send path). Nabla recomputes the hash and refuses a mismatch.
+        let declared_balance = self.map(|w| w.balance(), |w| w.balance())?;
+        let declared_hibernation_until =
+            self.map(|w| w.hibernation_until(), |w| w.hibernation_until())?;
+        let declared_wall_clock_lock =
+            self.map(|w| w.wall_clock_lock(), |w| w.wall_clock_lock())?;
+        let declared_emission_claimed_epoch = // §4.2a — the sixth anchored field
+            self.map(|w| w.emission_claimed_epoch(), |w| w.emission_claimed_epoch())?;
+        // ValidatorJoin §6b.13 — the floor and format block ride with the epoch.
+        let declared_stake_floor_until = self.map(|w| w.stake_floor_until(), |w| w.stake_floor_until())?;
+        let declared_wallet_format = self.map(|w| w.wallet_format(), |w| w.wallet_format())?;
+
         let cfg = SendConfig {
+            declared_balance,
+            declared_hibernation_until,
+            declared_wall_clock_lock,
+            declared_emission_claimed_epoch,
+            declared_stake_floor_until,
+            declared_wallet_format,
             oods_attestation: send_oods,
             private_key: inp.private_key,
             public_key: inp.public_key,
@@ -1002,8 +1309,9 @@ impl Wallet {
             current_state_id: inp.current_state_id,
             last_receipt_cbor: inp.last_receipt_cbor,
             fact_chain_cbor: inp.fact_chain_cbor,
+            fact_certificates: inp.fact_certificates,
             validators,
-            k: p.k,
+            k,
             blacklist: inp.blacklist,
             nabla_tcp_addresses: p.nabla_tcp_addresses,
             inbox_new: p.inbox_new,
@@ -1014,6 +1322,7 @@ impl Wallet {
             scar_pending_path: sp_path,
             scar_retry: scar_retry.clone(),
             resume: Some(round),
+            provenance_held,
         };
 
         match self.inner.as_ref() {
@@ -1288,6 +1597,35 @@ impl Wallet {
         self.map(|w| w.save(), |w| w.save())?.map_err(sdk_to_js)
     }
 
+    /// Fork Settlement W7e — record a fund outcome's register-ack provenance
+    /// (`provenance`, `heldCheques`) on the wallet — mirror of native
+    /// `register_with_nabla` recording it from every RegisterAck — so
+    /// `diagnose()` offers the burn exit of a held state. Records only.
+    #[wasm_bindgen(js_name = recordProvenance)]
+    pub fn record_provenance(&mut self, provenance: &str, held_cheques: Vec<String>) -> Result<(), JsValue> {
+        use axiom_sdk_core::types::NablaProvenance as P;
+        let p = match provenance {
+            "ok" => Some(P::Ok),
+            "settling" => Some(P::Wait),
+            "held" => {
+                let mut v = Vec::with_capacity(held_cheques.len());
+                for h in &held_cheques {
+                    let t: [u8; 32] = hex::decode(h).ok().and_then(|b| b.as_slice().try_into().ok())
+                        .ok_or_else(|| JsValue::from_str("recordProvenance: held cheque must be 32-byte hex"))?;
+                    v.push(t);
+                }
+                Some(P::Held(v))
+            }
+            _ => None,
+        };
+        self.map_mut(
+            |w| { w.record_nabla_provenance(p.clone()); Ok(()) },
+            |w| { w.record_nabla_provenance(p.clone()); Ok(()) },
+        )?
+        .map_err(sdk_to_js)?;
+        self.map(|w| w.save(), |w| w.save())?.map_err(sdk_to_js)
+    }
+
     // ── YPX-022 RECALL (repurposed) — retract a COMPLETED-but-undelivered payment ──
 
     /// Stash a send's serde-CBOR transaction (the `sendTxCbor` field
@@ -1480,7 +1818,10 @@ impl Wallet {
     ) -> Result<js_sys::Promise, JsValue> {
         let p: RedeemParams = serde_wasm_bindgen::from_value(params)
             .map_err(|e| JsValue::from_str(&format!("{label}: bad params: {e}")))?;
-        if p.k == 0 || p.validators.len() < p.k {
+        // YP §17.3.1.4 v2.19.0 (KI#150): a heal/HAL/burn/recall round is sized
+        // at the wallet's OWN tier (floor 3), derived — JS supplies no k.
+        let k = axiom_sdk_core::own_round_k(&inp.address);
+        if p.validators.len() < k {
             return Err(JsValue::from_str(&format!("{label}: fewer validators than k")));
         }
         let mut validators = Vec::with_capacity(p.validators.len());
@@ -1493,7 +1834,28 @@ impl Wallet {
         }
         let core_id = avm::core_id().map_err(|e| JsValue::from_str(&e))?;
 
+        // §5.2.2c KI#132 — the state this registration will announce. Read from
+        // the SAME wallet the round commits, so an honest browser wallet always
+        // matches its own k-signed receipt.state_hash; Nabla recomputes and
+        // refuses a mismatch.
+        let declared_balance = self.map(|w| w.balance(), |w| w.balance())?;
+        let declared_hibernation_until =
+            self.map(|w| w.hibernation_until(), |w| w.hibernation_until())?;
+        let declared_wall_clock_lock =
+            self.map(|w| w.wall_clock_lock(), |w| w.wall_clock_lock())?;
+        let declared_emission_claimed_epoch = // §4.2a — the sixth anchored field
+            self.map(|w| w.emission_claimed_epoch(), |w| w.emission_claimed_epoch())?;
+        // ValidatorJoin §6b.13 — the floor and format block ride with the epoch.
+        let declared_stake_floor_until = self.map(|w| w.stake_floor_until(), |w| w.stake_floor_until())?;
+        let declared_wallet_format = self.map(|w| w.wallet_format(), |w| w.wallet_format())?;
+
         let cfg = HealConfig {
+            declared_balance,
+            declared_hibernation_until,
+            declared_wall_clock_lock,
+            declared_emission_claimed_epoch,
+            declared_stake_floor_until,
+            declared_wallet_format,
             private_key: inp.private_key,
             public_key: inp.public_key,
             address: inp.address,
@@ -1505,11 +1867,13 @@ impl Wallet {
             burn_target: inp.burn_target,
             kind,
             cl1_hibernation_until: inp.cl1_hibernation_until,
+            cl1_wall_clock_lock: inp.cl1_wall_clock_lock,
             core_id,
             last_receipt_cbor: inp.last_receipt_cbor,
             fact_chain_cbor: inp.fact_chain_cbor,
+            fact_certificates: inp.fact_certificates,
             validators,
-            k: p.k,
+            k,
             blacklist: inp.blacklist,
             nabla_tcp_addresses: p.nabla_tcp_addresses,
             inbox_new: p.inbox_new,
@@ -1604,13 +1968,20 @@ struct HealInputs {
     is_tx_heal: bool,
     last_receipt_cbor: Option<Vec<u8>>,
     fact_chain_cbor: Option<Vec<u8>>,
+    /// YP §26.17.6.5 B4 — the wallet's certificates for its chain's witnesses.
+    fact_certificates: Vec<axiom_core_logic::types::VBCProofBundle>,
     blacklist: Vec<[u8; 32]>,
     cl1_hibernation_until: u64,
+    // §5.2.2c — travels WITH the hibernation deadline: `compute_state_hash`
+    // binds both, so a recovery round declaring one without the other
+    // re-derives a hash matching no k-signed receipt.
+    cl1_wall_clock_lock: u64,
 }
 
 fn heal_inputs<S: Storage, P: Platform>(w: &CoreWallet<S, P>) -> Result<HealInputs, JsValue> {
     let address = w.address().map_err(sdk_to_js)?;
     let hib = w.hibernation_until();
+    let wcl = w.wall_clock_lock();
     let base = |consumed: [u8; 32]| -> HealInputs {
         HealInputs {
             private_key: w.private_key().to_vec(),
@@ -1625,8 +1996,10 @@ fn heal_inputs<S: Storage, P: Platform>(w: &CoreWallet<S, P>) -> Result<HealInpu
             is_tx_heal: false,
             last_receipt_cbor: w.last_receipt().map(|b| b.to_vec()),
             fact_chain_cbor: w.fact_chain().map(|b| b.to_vec()),
+            fact_certificates: w.certificates_for_current_chain(),
             blacklist: w.poisoned_committers().to_vec(),
             cl1_hibernation_until: hib,
+            cl1_wall_clock_lock: wcl,
         }
     };
     let garbage = w.garbage_state_ids();
@@ -1657,8 +2030,10 @@ fn heal_inputs<S: Storage, P: Platform>(w: &CoreWallet<S, P>) -> Result<HealInpu
 
 /// Inputs for an EXPLICIT scar-burn — the de-orchestrated counterpart that
 /// `heal_inputs` used to carry implicitly. Resolves the first scarred FACT
-/// link into a kind=Heal self-send with `burn_target` set + `amount` = the
-/// scar amount (value DESTROYED). Errors when there is nothing to burn.
+/// link with a burn carrying `burn_target` + `amount` = the scar amount (value
+/// DESTROYED) — KI#241 F-2b: `ump::build_heal_transaction` emits it in the
+/// YPX-001 §1.5.4 `BURN_ADDRESS` shape (was a kind=Heal self-send, invisible to
+/// Nabla's provenance burn exit). Errors when there is nothing to burn.
 /// Burns ONE scar per call; the caller re-invokes while scars remain.
 fn burn_inputs<S: Storage, P: Platform>(w: &CoreWallet<S, P>) -> Result<HealInputs, JsValue> {
     let address = w.address().map_err(sdk_to_js)?;
@@ -1684,8 +2059,10 @@ fn burn_inputs<S: Storage, P: Platform>(w: &CoreWallet<S, P>) -> Result<HealInpu
         is_tx_heal: false,
         last_receipt_cbor: w.last_receipt().map(|b| b.to_vec()),
         fact_chain_cbor: w.fact_chain().map(|b| b.to_vec()),
+        fact_certificates: w.certificates_for_current_chain(),
         blacklist: w.poisoned_committers().to_vec(),
         cl1_hibernation_until: w.hibernation_until(),
+        cl1_wall_clock_lock: w.wall_clock_lock(), // §5.2.2c — the anchor binds the PAIR
     })
 }
 
@@ -1726,8 +2103,10 @@ fn hal_inputs<S: Storage, P: Platform>(
         is_tx_heal: false, // HAL never clears CLARA (it's a healthy-wallet path)
         last_receipt_cbor: w.last_receipt().map(|b| b.to_vec()),
         fact_chain_cbor: w.fact_chain().map(|b| b.to_vec()),
+        fact_certificates: w.certificates_for_current_chain(),
         blacklist: w.poisoned_committers().to_vec(),
         cl1_hibernation_until: w.hibernation_until(),
+        cl1_wall_clock_lock: w.wall_clock_lock(), // §5.2.2c — the anchor binds the PAIR
     })
 }
 
@@ -1758,8 +2137,10 @@ fn recall_inputs<S: Storage, P: Platform>(w: &CoreWallet<S, P>) -> Result<HealIn
         is_tx_heal: false, // recall never clears CLARA
         last_receipt_cbor: w.last_receipt().map(|b| b.to_vec()),
         fact_chain_cbor: w.fact_chain().map(|b| b.to_vec()),
+        fact_certificates: w.certificates_for_current_chain(),
         blacklist: w.poisoned_committers().to_vec(),
         cl1_hibernation_until: w.hibernation_until(),
+        cl1_wall_clock_lock: w.wall_clock_lock(), // §5.2.2c — the anchor binds the PAIR
     })
 }
 
@@ -1774,10 +2155,20 @@ fn spawn_heal<S: Storage + 'static>(
         let t = JsAsyncTransport::new(transport);
         let platform = WebPlatform::new();
         let mut machine = HealMachine::new(cfg);
-        let outcome = run_async_full(&mut machine, &storage, &t, &platform, on_step)
-            .await
-            .map_err(sdk_to_js)?;
-        Ok(heal_outcome_to_js(&outcome))
+        let result = run_async_full(&mut machine, &storage, &t, &platform, on_step).await;
+        // YPX-022 RECALL — same as the claim and the send: a heal / HAL
+        // re-anchor / scar-burn is a SELF-TRANSACTION and is recallable
+        // (the owner 2026-09-17). JS stashes it with `wallet.stashLastSendTx()`.
+        let tx_cbor = machine.built_tx_cbor();
+        let outcome = result.map_err(sdk_to_js)?;
+        let obj = heal_outcome_to_js(&outcome);
+        if let Some(b) = &tx_cbor {
+            let arr = js_sys::Uint8Array::new_with_length(b.len() as u32);
+            arr.copy_from(b);
+            let _ = js_sys::Reflect::set(
+                &obj.clone().into(), &JsValue::from_str("sendTxCbor"), &arr);
+        }
+        Ok(obj)
     })
 }
 
@@ -1824,6 +2215,8 @@ struct SendInputs {
     current_state_id: [u8; 32],
     last_receipt_cbor: Option<Vec<u8>>,
     fact_chain_cbor: Option<Vec<u8>>,
+    /// YP §26.17.6.5 B4 — the wallet's certificates for its chain's witnesses.
+    fact_certificates: Vec<axiom_core_logic::types::VBCProofBundle>,
     blacklist: Vec<[u8; 32]>,
 }
 
@@ -1842,6 +2235,7 @@ fn send_inputs<S: Storage, P: Platform>(w: &CoreWallet<S, P>) -> Result<SendInpu
         current_state_id,
         last_receipt_cbor: w.last_receipt().map(|b| b.to_vec()),
         fact_chain_cbor: w.fact_chain().map(|b| b.to_vec()),
+        fact_certificates: w.certificates_for_current_chain(),
         blacklist: w.poisoned_committers().to_vec(),
     })
 }
@@ -1948,6 +2342,8 @@ struct RedeemInputs {
     private_key: Vec<u8>,
     public_key: Vec<u8>,
     address: String,
+    /// YP §17.3.1.4 v2.19.0 (KI#150): the round's k, from the cheque's tiers.
+    k: usize,
     current_balance: u64,
     current_wallet_seq: u64,
     current_state_id: [u8; 32],
@@ -1956,6 +2352,8 @@ struct RedeemInputs {
     bundle_cbor: Vec<u8>,
     txid: [u8; 32],
     amount: u64,
+    /// KI#241 F-2 — the cheque's verified origin, for the redeem leg.
+    cheque_origin: Option<axiom_core_logic::types::OriginRecord>,
 }
 
 fn redeem_inputs<S: Storage, P: Platform>(
@@ -1977,6 +2375,18 @@ fn redeem_inputs<S: Storage, P: Platform>(
     if let Some(spliced) = splice_self_redeem_blessing(w, &bundle_cbor) {
         bundle_cbor = spliced;
     }
+    // YP §17.3.1.4 v2.19.0 (KI#150): k comes from the CHEQUE — its receiver
+    // tier (a charge redeems at the sender's). Same builder as native redeem().
+    let k = {
+        let bundle: axiom_core_logic::types::ChequeBundle = ciborium::de::from_reader(&bundle_cbor[..])
+            .map_err(|e| JsValue::from_str(&format!("redeemFund: cheque bundle decode: {e}")))?;
+        let first = bundle.cheques.first()
+            .ok_or_else(|| JsValue::from_str("redeemFund: empty cheque bundle"))?;
+        axiom_sdk_core::effective_redeem_k(
+            axiom_sdk_core::wallet_id_extract_k(&first.receiver_wallet_id),
+            axiom_sdk_core::wallet_id_extract_k(&first.sender_wallet_id),
+        )
+    };
     let current_state_id: [u8; 32] = w
         .state_id()
         .try_into()
@@ -1985,6 +2395,7 @@ fn redeem_inputs<S: Storage, P: Platform>(
         private_key: w.private_key().to_vec(),
         public_key: w.public_key().to_vec(),
         address: w.address().map_err(sdk_to_js)?,
+        k,
         current_balance: w.balance(),
         current_wallet_seq: w.wallet_seq(),
         current_state_id,
@@ -1993,6 +2404,7 @@ fn redeem_inputs<S: Storage, P: Platform>(
         bundle_cbor,
         txid,
         amount,
+        cheque_origin: axiom_sdk_core::recv::send_origin_of_bundle(&bytes),
     })
 }
 
@@ -2085,6 +2497,12 @@ fn redeem_outcome_to_js(o: &RedeemOutcome) -> JsValue {
     fc.copy_from(&o.fact_chain_cbor);
     set("factChainCbor", &fc);
     set("registered", &JsValue::from_bool(o.registered));
+    // Fork Settlement W7e-a — the redeem is k-signed (commit it) but its leg
+    // did not reproduce the validators' commitment, so it was NOT registered
+    // at Nabla (`registered == false`). Absent when there was no refusal.
+    if let Some(why) = &o.redeem_leg_refusal {
+        set("redeemLegRefusal", &JsValue::from_str(why));
+    }
     // Per-validator receiver-pays fee split → the UI shows where the fee went.
     let fb: Vec<FeeShareView> = o
         .fee_breakdown
@@ -2095,6 +2513,25 @@ fn redeem_outcome_to_js(o: &RedeemOutcome) -> JsValue {
         set("feeBreakdown", &v);
     }
     set_oods_on(&obj, &o.oods_attestation_cbor);
+    // ForkSettlement §4 (R3) — informational settle report of the cheque's
+    // origin (RULE 5B: the page decides whether to wait; the SDK never does).
+    {
+        let (state, secs) = axiom_sdk_core::types::origin_settlement_parts(o.origin_settlement);
+        set("originSettlement", &JsValue::from_str(state));
+        if let Some(s) = secs {
+            set("settlesInSecs", &JsValue::from_f64(s as f64));
+        }
+    }
+    // Fork Settlement W7e — the register ack's provenance ("held" → the page
+    // shows the burn-to-release line and calls `recordProvenance`; nothing is
+    // burned, RULE 5B).
+    {
+        let (prov, held) = axiom_sdk_core::types::provenance_parts(o.provenance.as_ref());
+        set("provenance", &JsValue::from_str(prov));
+        if let Ok(v) = serde_wasm_bindgen::to_value(&held) {
+            set("heldCheques", &v);
+        }
+    }
     obj.into()
 }
 
@@ -2111,10 +2548,24 @@ fn spawn_genesis<S: Storage + 'static>(
         let t = JsAsyncTransport::new(transport);
         let platform = WebPlatform::new();
         let mut machine = GenesisClaimMachine::new(cfg);
-        let outcome = run_async_full(&mut machine, &storage, &t, &platform, on_step)
-            .await
-            .map_err(sdk_to_js)?;
-        Ok(genesis_outcome_to_js(&outcome))
+        let result = run_async_full(&mut machine, &storage, &t, &platform, on_step).await;
+        // YPX-022 RECALL — surface the claim's own tx CBOR, same as a send.
+        // A claim is a SELF-TRANSACTION: it writes two FACT links under one
+        // txid (YPX-001 §1.2.1), which is the only shape where KI#189's
+        // `unresolved_target_index` differs from a first-match. The owner ruled
+        // 2026-09-17 that recall must work for self-transactions, and until
+        // then NOTHING retained this tx on any path, so a browser claim could
+        // never be recalled. JS stashes it with `wallet.stashLastSendTx()`.
+        let tx_cbor = machine.built_tx_cbor();
+        let outcome = result.map_err(sdk_to_js)?;
+        let obj = genesis_outcome_to_js(&outcome);
+        if let Some(b) = &tx_cbor {
+            let arr = js_sys::Uint8Array::new_with_length(b.len() as u32);
+            arr.copy_from(b);
+            let _ = js_sys::Reflect::set(
+                &obj.clone().into(), &JsValue::from_str("sendTxCbor"), &arr);
+        }
+        Ok(obj)
     })
 }
 
@@ -2138,6 +2589,8 @@ fn genesis_outcome_to_js(o: &GenesisFundOutcome) -> JsValue {
     set("witnessCount", &JsValue::from_f64(o.witness_count as f64));
     set_oods_on(&obj, &o.oods_attestation_cbor);
     set("registered", &JsValue::from_bool(o.registered));
+    // §5.2.2c — BigInt (u64): passed straight back to `commitGenesisFund`.
+    set("producedHibernationUntil", &JsValue::from(o.produced_hibernation_until));
     obj.into()
 }
 
@@ -2181,28 +2634,49 @@ pub fn get_core_id() -> Result<String, JsValue> {
 /// Web Worker that has called `setup(elf)` in its own context, so the heavy
 /// AVM execution never blocks the UI thread. Mirrors the in-process
 /// `avm::run_cl1` the async driver falls back to.
+///
+/// KI#242: `tx_cbor` / `current_state_cbor` are the CBOR of
+/// `axiom_sdk_core::machine::cl1_worker_inputs_to_cbor` (the page's `txJson` /
+/// `stateJson` argument names predate this; the bytes are opaque to JS).
 #[wasm_bindgen(js_name = cl1Run)]
 pub fn cl1_run(
-    tx_json: &[u8],
-    current_state_json: &[u8],
+    tx_cbor: &[u8],
+    current_state_cbor: &[u8],
     prev_receipts: Option<Vec<u8>>,
     fact_chain: Option<Vec<u8>>,
     client_private_key: &[u8],
     now: f64,
+    // YP §26.17.6.5 B4 — CBOR `Vec<VBCProofBundle>` of the wallet's certificates
+    // for the chain's witnesses; undefined from JS = none (the validator's store
+    // completes the set, and Core refuses what nobody presents).
+    fact_certificates_cbor: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, JsValue> {
     let prev: Vec<&[u8]> = prev_receipts.as_deref().map(|b| alloc::vec![b]).unwrap_or_default();
+    let fact_certificates: Vec<axiom_core_logic::types::VBCProofBundle> = match fact_certificates_cbor {
+        Some(b) if !b.is_empty() => ciborium::from_reader(b.as_slice())
+            .map_err(|e| JsValue::from_str(&alloc::format!("runCl1: bad fact_certificates: {e}")))?,
+        _ => Vec::new(),
+    };
+    let (tx, current_state) =
+        axiom_sdk_core::machine::cl1_worker_inputs_from_cbor(tx_cbor, current_state_cbor)
+            .map_err(|e| JsValue::from_str(&alloc::format!("runCl1: {e}")))?;
     avm::run_cl1(
-        tx_json,
-        current_state_json,
+        &tx,
+        current_state.as_ref(),
         &prev,
         fact_chain.as_deref(),
+        &fact_certificates,
         client_private_key,
         now as u64,
     )
     .map_err(|e| JsValue::from_str(&e))
 }
 
-/// Worker entry point for CL5 (see [`cl1_run`]).
+/// Worker entry point for CL5 (see [`cl1_run`]). Returns the WHOLE run —
+/// [`axiom_sdk_core::Cl5Run::to_cbor`] bytes (signed attestation + the
+/// `PublicInputs` the AVM ran + Core's `PublicOutputs`) — because the redeem
+/// machine builds its Nabla leg from the run (Fork Settlement W7e-a); the page
+/// transport decodes it with `Cl5Run::from_cbor` (`transport.rs::run_cl5`).
 #[wasm_bindgen(js_name = cl5Run)]
 #[allow(clippy::too_many_arguments)]
 pub fn cl5_run(
@@ -2211,31 +2685,51 @@ pub fn cl5_run(
     current_balance: u64,
     wallet_seq: u64,
     current_hibernation: u64, // YPX-020 — receiver's hibernation_until (JS supplies from wallet state)
+    // §5.2.2c — the wallet's stake lock (JS supplies from wallet state, slot 6).
+    // Required, not trailing-optional: a browser wallet that omits it would run
+    // its local CL5 pre-check as though no lock were held.
+    current_wall_clock_lock: u64,
+    current_emission_claimed_epoch: u64, // §4.2a — the sixth §15 field, same rule as the lock
+    current_stake_floor_until: u64, // ValidatorJoin §6b.13 — the seventh §15 field, same rule
+    // §6b.13 — the wallet-format block as CBOR (JS carries it as bytes).
+    current_wallet_format: &[u8],
     state_id: &[u8],
     cheque_claim_proof: Option<Vec<u8>>,
     txid_attestation: Option<Vec<u8>>,
     client_private_key: &[u8],
     now: f64,
-    // YPX-022 §2.2.2 — the wallet's cached OODS reading (CBOR), trailing arg
-    // so an un-updated caller degrades to a flagless (non-completion) redeem.
+    // YPX-022 §2.2.2 — the wallet's cached OODS reading (CBOR).
     oods_attestation: Option<Vec<u8>>,
+    // Fable review 2026-10-01 F-1(b) — the receiver's last k-signed receipt as
+    // CBOR `Vec<Receipt>` (an empty array for a first-time receiver). REQUIRED:
+    // the run's input hash binds it, so a missing value must not default.
+    prev_receipts: &[u8],
 ) -> Result<Vec<u8>, JsValue> {
     let sid: [u8; 32] = state_id
         .try_into()
         .map_err(|_| JsValue::from_str("cl5Run: state_id must be 32 bytes"))?;
-    avm::run_cl5(
+    let prev_receipts: Vec<axiom_core_logic::types::Receipt> = ciborium::from_reader(prev_receipts)
+        .map_err(|e| JsValue::from_str(&format!("cl5Run: prev_receipts decode: {e}")))?;
+    avm::run_cl5_full(
         receiver_pk,
         cheque_bundle,
         current_balance,
         wallet_seq,
         current_hibernation,
+        current_wall_clock_lock,
+        current_emission_claimed_epoch,
+        current_stake_floor_until,
+        ciborium::from_reader(current_wallet_format)
+            .map_err(|e| JsValue::from_str(&format!("cl5Run: wallet_format decode: {e}")))?,
         sid,
+        prev_receipts,
         cheque_claim_proof.as_deref(),
         txid_attestation.as_deref(),
         oods_attestation.as_deref(),
         client_private_key,
         now as u64,
     )
+    .and_then(|run| run.to_cbor())
     .map_err(|e| JsValue::from_str(&e))
 }
 
@@ -2244,6 +2738,18 @@ pub fn cl5_run(
 #[wasm_bindgen(js_name = canonicalCoreId)]
 pub fn canonical_core_id() -> String {
     axiom_core_logic::version::CANONICAL_CORE_ID.to_string()
+}
+
+/// KI#240 — the core/logic tuning profile this wasm was compiled with, as the
+/// greppable marker (`version::TUNING_PROFILE_MARKER`). ⚠ Never spell the
+/// marker literally in a doc comment here: binding generators embed docs in the
+/// artifact, and a literal would plant a marker the code did not compile. Exporting it is
+/// what puts the marker's BYTES into the shipped `.wasm` (an unused `&str` const
+/// emits nothing), so `scripts/build_profile.py verify` can measure the web
+/// wallet against the ELF like every native. Read-only, not protocol surface.
+#[wasm_bindgen(js_name = tuningProfile)]
+pub fn tuning_profile() -> String {
+    axiom_core_logic::version::TUNING_PROFILE_MARKER.to_string()
 }
 
 // ── Free functions ──────────────────────────────────────────────────────
@@ -2388,7 +2894,8 @@ struct GenesisParams {
     reference: String,
     offered_fee: u64,
     validators: Vec<GenesisValidatorParam>,
-    k: usize,
+    // No `k`: YP §17.3.1.4 v2.19.0 (KI#150) — the round's k is derived from
+    // the artifact (own address / receiver address / cheque), never supplied.
     inbox_new: String,
     inbox_cur: String,
     poll_interval_ms: u64,
@@ -2408,7 +2915,7 @@ struct GenesisValidatorParam {
 #[serde(rename_all = "camelCase")]
 struct RedeemParams {
     validators: Vec<GenesisValidatorParam>,
-    k: usize,
+    // No `k`: YP §17.3.1.4 v2.19.0 (KI#150) — derived from the artifact.
     inbox_new: String,
     inbox_cur: String,
     poll_interval_ms: u64,
@@ -2442,6 +2949,23 @@ struct PendingChequeView {
 
 // ── Error mapping ──────────────────────────────────────────────────────
 
+/// Read the §4.6a interrupted-redeem marker via the ONE path owner on Wallet
+/// (RULE 1 — the same accessor the guards and diagnose() use).
+fn read_pending_redeem_marker<S: axiom_sdk_core::traits::Storage, P: axiom_sdk_core::traits::Platform>(
+    w: &axiom_sdk_core::Wallet<S, P>,
+) -> Option<String> {
+    let b = w.storage_ref().read(&w.pending_redeem_marker_path()).ok()??;
+    let s = String::from_utf8_lossy(&b).to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn clear_pending_redeem_marker<S: axiom_sdk_core::traits::Storage, P: axiom_sdk_core::traits::Platform>(
+    w: &axiom_sdk_core::Wallet<S, P>,
+) {
+    let _ = w.storage_ref().remove(&w.pending_redeem_marker_path());
+    let _ = w.storage_ref().remove(&w.pending_redeem_evidence_path());
+}
+
 fn sdk_to_js(e: axiom_sdk_core::SdkError) -> JsValue {
     let obj = js_sys::Object::new();
     let _ = js_sys::Reflect::set(
@@ -2467,30 +2991,6 @@ fn sdk_to_js(e: axiom_sdk_core::SdkError) -> JsValue {
         );
     }
     obj.into()
-}
-
-// ── VSP (Validator Status Protocol) — YPX-008 cold discovery ──────
-//
-// Ported 2026-06-11 from the deleted `axiom-webclient` crate. The
-// browser-side codec for the free, unauthenticated validator-status
-// query (YPX-008). Used at cold-start to discover validators before
-// the browser wallet has a `validators.list` to read.
-
-/// Build a framed VSP request ready to ship to a validator's VSP
-/// endpoint (e.g. via the JS `transport.js` channel). Returns the
-/// raw wire bytes (`[u32-BE length | CBOR body]`).
-#[wasm_bindgen(js_name = buildVspRequest)]
-pub fn build_vsp_request() -> Result<Vec<u8>, JsValue> {
-    vsp::build_request().map_err(|e| JsValue::from_str(&e))
-}
-
-/// Parse a framed VSP response into JSON. Browser JS then re-parses
-/// the JSON; the CBOR→typed→JSON round-trip keeps the FFI surface
-/// stable across builds (CBOR field renames don't ripple into the
-/// JS bridge).
-#[wasm_bindgen(js_name = parseVspResponse)]
-pub fn parse_vsp_response(response_cbor: &[u8]) -> Result<String, JsValue> {
-    vsp::parse_response(response_cbor).map_err(|e| JsValue::from_str(&e))
 }
 
 // ── Send Proof (bank-grade) — offline verify + certificate, WASM-safe ────────

@@ -18,8 +18,53 @@ use axiom_sdk_core::traits::NablaTransport;
 // skeleton → no seq-proof weight → completion marks stuck at the writer).
 // Register is best-effort/async to the send; a longer wait is correct.
 // The >1s register WARN in nabla_node measures the real distribution.
+//
+// KI#92 note (2026-08-15): a 45s experiment was REVERTED. The theory was that a
+// longer wait avoids failover thrash when a recorder is slow-but-responding.
+// In practice the KI#92-contended nodes TIME OUT (never answer in-window) rather
+// than answer slowly, so a longer timeout just wastes 45s per miss on the
+// failure path (measured: a genesis claim went 75s → 301s). The real fix is
+// KI#92 #2 (unserialize the recorder's single global lock), not timeout tuning;
+// keep the baseline here.
 const TIMEOUT_SECS: u64 = 15;
-const MAX_MSG_BYTES: usize = 1_048_576;
+// Client wire cap. MUST be >= the Nabla node's `WIRE_MAX_MSG_BYTES`
+// (nabla/src/transport.rs = 20 MiB), or a legitimate message the server
+// would accept is rejected client-side before it is ever sent. This was
+// left stale at 1 MiB when the server cap was raised for the KI#79 era
+// transfer; a TX_HEAL register whose fact chain + receipts + witness sigs
+// exceeded 1 MiB then failed fatally with "Message too large", so CLARA
+// recovery could not complete (KI: multi-host 24h soak 2026-08-13, 0/4
+// heals). Keep this in lockstep with `WIRE_MAX_MSG_BYTES`.
+const MAX_MSG_BYTES: usize = 20_971_520; // 20 MiB — matches nabla WIRE_MAX_MSG_BYTES
+
+/// Connect with the SAME 15s deadline the read/write sides already have.
+///
+/// `TcpStream::connect` alone has NO deadline — the OS SYN-retry default is
+/// ~130s on Linux. That was invisible while every dial target answered or
+/// RST'd, but the §5.6a-bis picker pool now carries peer-composed WAN
+/// addresses, and dialing OUR OWN public address from inside the same NAT
+/// black-holes the SYN (no hairpin, no RST): measured 2026-08-27, a genesis
+/// claim wedged 16+ min in SYN-SENT retry cycles against 60.56.119.36:7302
+/// while seven loopback nodes sat idle. This is NOT timeout tuning (the KI#92
+/// 45s experiment above stays reverted) — it is the missing deadline that
+/// lets the attempt FAIL so the picker can rotate and avoid.
+///
+/// Addresses may be domains (discovery hints relay verbatim; resolve at dial
+/// time), so resolve first and give each candidate the bounded attempt.
+fn connect_bounded(address: &str) -> std::io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<_> = address.to_socket_addrs()?.collect();
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(TIMEOUT_SECS)) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "no addresses resolved")
+    }))
+}
 
 /// Desktop NablaTransport using std::net::TcpStream.
 pub struct TcpNablaTransport;
@@ -45,7 +90,7 @@ impl NablaTransport for TcpNablaTransport {
             ));
         }
 
-        let mut stream = TcpStream::connect(address).map_err(|e| {
+        let mut stream = connect_bounded(address).map_err(|e| {
             SdkError::retryable(
                 ErrorCode::NetworkTimeout,
                 format!("Nabla TCP connect failed ({}): {}", address, e),
@@ -93,7 +138,7 @@ impl NablaTransport for TcpNablaTransport {
         body: &[u8],
     ) -> SdkResult<Vec<u8>> {
         // Minimal HTTP/1.1 client — no external deps.
-        let mut stream = TcpStream::connect(address).map_err(|e| {
+        let mut stream = connect_bounded(address).map_err(|e| {
             SdkError::retryable(
                 ErrorCode::NetworkTimeout,
                 format!("Nabla HTTP connect failed ({}): {}", address, e),

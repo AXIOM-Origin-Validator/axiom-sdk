@@ -49,17 +49,9 @@ fn main() {
     tx.client_sig = client.sign(&sig_msg).to_bytes().to_vec();
 
     let txid = axiom_core_logic::compute::compute_txid(&tx);
-    let commitment = {
-        let mut h = blake3::Hasher::new();
-        h.update(b"AXIOM_WITNESS_V2");
-        h.update(&tx.consumed_state_id);
-        h.update(&tx.client_pk);
-        h.update(&tx.wallet_seq.to_le_bytes());
-        h.update(tx.receiver_wallet_id.as_bytes());
-        h.update(&tx.amount.to_le_bytes());
-        h.update(&tx.nonce.to_le_bytes());
-        *h.finalize().as_bytes()
-    };
+    // THE builder (KI#55, RULE 1) — a demo that re-derives the commitment by
+    // hand keeps "passing" after the preimage changes.
+    let commitment = axiom_core_logic::validation::compute_commitment_hash(&tx);
 
     let mk_ws = |seed: u8| -> WitnessSig {
         let v = SigningKey::from_bytes(&[seed; 32]);

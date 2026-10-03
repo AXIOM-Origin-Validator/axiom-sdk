@@ -26,11 +26,33 @@ dev-mode = ["axiom-sdk-core/dev-mode"]
 # builds must too). NEVER add to `default`. See the hooks in
 # src/nabla.rs (register-fail) and src/send.rs (OODS inject, die-at-hop).
 chaos = []
+# ADVERSARY SIMULATION (2026-09-30). Compiles in ONE switch — env
+# AXIOM_ADVERSARY_SKIP_BAN_PRECHECK=1 skips the §4.6 fail-closed BANNED/FROZEN
+# receiver warning, i.e. behaves like an attacker's REWRITTEN SDK (RULE 5: the SDK
+# is not a security boundary). Used ONLY by `double_spend_fork_test.py
+# --adversary-sdk` to prove the PROTOCOL (Core inheritance + honest Nabla withholding
+# the vouch) stops a fork without the SDK's help. DEFAULT-OFF, never in `default`,
+# never in a shipped build; the normal harness wheel does not carry it either.
+# Second switch (2026-09-30, ForkSettlement §9o live gate): env
+# AXIOM_ADVERSARY_REGISTER_DOOR=host:port pins every register + fact-confirm to ONE
+# Nabla node (an attacker chooses its door) — used by `double_spend_fork_test.py
+# --lost-flood / --honest-reorder` (src/nabla.rs `adversary_pinned_door`).
+adversary-sim = []
 
 [dependencies]
 axiom-sdk-core = { path = "../core" }
-axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a" }
-axiom-dmap-vm = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a", default-features = false, features = ["std", "riscv-interpreter", "cranelift-jit-backend", "dev-mode"] }
+axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-d1e5cb67" }
+# disable-audit: the SDK is a CLIENT, not a validator — it has no Lambda to complete a
+# §23.14 self-audit, so the AVM's audit/pulse machinery must NOT run here (else the reused
+# process-wide AVM arms a self-audit it can never complete and self-terminates a redeem after
+# AUDIT_COUNTDOWN_TXS ops — surfaced live 2026-09-22). Same posture as ANTIE. Host-only, does
+# NOT affect the guest ELF/CoreID or the DMAP execution proof.
+# ⚠ KI#240: NO `dev-mode` here (it was, and it forced axiom-core-logic/dev-mode — the
+# DEV register twins — into every SDK build, the wheel included, whatever the tree's
+# key: a ceremony-keyed network's SDK stamped dev stake locks the REAL ELF refused).
+# The profile is chosen by the one rule at build time:
+#   maturin build --release -m sdk/python/Cargo.toml $(python3 scripts/build_profile.py --features axiom-sdk-python)
+axiom-dmap-vm = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-d1e5cb67", default-features = false, features = ["std", "riscv-interpreter", "cranelift-jit-backend", "disable-audit"] }
 getrandom = "0.2"
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }

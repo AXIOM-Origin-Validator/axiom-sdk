@@ -36,6 +36,11 @@ pub enum ErrorCode {
     SendSuccessRegistrationPending,
     /// All validators unreachable after retries.
     NetworkTimeout,
+    /// A validator ANSWERED and rejected — a protocol verdict, not a
+    /// network condition. KI#103: this used to be reported as
+    /// `NetworkTimeout`, which sent every diagnosis chasing the network
+    /// when a validator had already said exactly what was wrong.
+    ValidatorRejected,
     /// Validators are temporarily overloaded.
     NetworkCongested,
     /// Wallet state diverged from network — heal required.
@@ -71,6 +76,53 @@ pub enum ErrorCode {
     /// fresh send to a different receiver (which invalidates the
     /// pending record automatically once the wallet moves).
     ScarConsentRequired,
+    /// ForkSettlement §4 / R3, Q4 (KI#221, SDK wave 5): the wallet's FACT
+    /// chain carries an INHERITED origin (money it received) whose sender
+    /// REGISTERED it at Nabla but whose registration has not yet SETTLED
+    /// (`axiom_core_logic::fact::origin_settle_ready_at` — Core's ONE
+    /// ready-time definition; settle floor 200 s real / 40 s dev on the
+    /// vouching node's clock). The SDK REFUSED the send before any witness
+    /// request: nothing was witnessed, no funds moved. `recovery` is
+    /// `RetryAfter(N)` — N seconds on the vouching node's clock until the
+    /// origin settles; retrying then clears the inherited scar by itself (the
+    /// sweep splices the settled attestation) and the send proceeds without
+    /// ever meeting the receiver-consent gate (`ScarConsentRequired`).
+    ///
+    /// Operational / WaitAndRetry — the same classification as Core's
+    /// `E_TX_VELOCITY_TOO_FAST`: the network is healthy and nobody is at
+    /// fault; this is NOT consent and NOT a heal/burn trigger. If it recurs
+    /// PAST the settle floor, the origin is contested (a fork was registered)
+    /// and the scar is real — `diagnose()` then offers burn.
+    ///
+    /// ⚠ RULE 5: this is SDK convenience (it spares the honest user a consent
+    /// round on a transient scar). The load-bearing rule is Core's
+    /// `origin_settled_link` / `origin_settled_cl5` — an SDK that skips this
+    /// wait just walks into the consent gate; it cannot clear anything.
+    ScarSettling,
+    /// §23.15 TVL (KI#227, 2026-09-29): the send's OODS reading cannot clear
+    /// Core's Transaction Velocity Limit — the attested tick is fewer than
+    /// `TX_VELOCITY_MIN_TICKS` (dev twin for a dev-class account) after the
+    /// previous receipt's `oods_flag.tick`. The SDK already fetched ONE fresh
+    /// reading (the cached one is refreshed only by a register ack, so a failed
+    /// register left it stale) and it is still inside the floor — or no Nabla
+    /// node answered. REFUSED before any witness request: nothing was witnessed,
+    /// no funds moved. `recovery` is `RetryAfter(N)` (N = seconds until the
+    /// floor clears on the fresh reading's clock), or `Retry` when no node
+    /// answered.
+    ///
+    /// Operational / WaitAndRetry — the SDK-side twin of Core's
+    /// `E_TX_VELOCITY_TOO_FAST`, raised locally so the wallet does not spend a
+    /// witness round on a guaranteed refusal. NOT a heal/burn trigger.
+    ///
+    /// ⚠ RULE 5: convenience only. The load-bearing rule is Core's
+    /// `validation.rs::verify_tx_velocity`; a patched SDK that skips this gets
+    /// `E_TX_VELOCITY_TOO_FAST` from every validator instead.
+    TxVelocityWait,
+    /// KI#101 (2026-09-12): validator selection could not seat the S-ABR
+    /// overlap the previous round requires — too few of the previous
+    /// witnesses are reachable (blacklisted / cooled down). The round was
+    /// NOT started. Retry when they are back, or HAL if they are gone.
+    InsufficientOverlap,
 
     // ── Recv ────────────────────────────────────────────────────────────
     // recv() is lenient — malformed cheques are skipped, not errors.
@@ -88,8 +140,37 @@ pub enum ErrorCode {
     /// policy refused to redeem an unconfirmed cheque. Caller
     /// retries the verify pass later before redeeming again.
     ChequeVerifyPending,
+    /// The redeem round finalized at the validators but the finalizer's
+    /// chain-bearing reply has NOT ARRIVED YET. NOT a failure.
+    ///
+    /// ⚠ AXIOM IS ASYNC AND HAS NO DEADLINE. Only the finalizer's reply
+    /// carries `receiver_fact_chain`, and over a real mail carrier it can land
+    /// minutes after the other k-1 replies. Measured 2026-08-25: a chain was
+    /// built correctly by beta, delivered correctly by Purelymail, and was
+    /// still sitting UNREAD in the wallet's own `inbox/new` — while the redeem
+    /// had already returned a FATAL error because it stopped waiting at k
+    /// signatures. Two such chains were recovered from disk after the fact.
+    ///
+    /// The wallet is untouched and the round is resumable: the caller simply
+    /// has not received the chain yet and cannot finalize until it does. That
+    /// is the ONE genuinely serial point in the protocol — a wallet without its
+    /// chain must not trade — so the correct response is to WAIT, not to fail.
+    ///
+    /// ⚠ POLICY LIVES IN THE APPLICATION (RULE 5(B) / §14). The SDK reports
+    /// this and stops; how long to wait is the app's decision, never the SDK's.
+    /// Do NOT turn this back into a fatal error to make a counter look tidy —
+    /// that is what made a waiting wallet read as a broken one.
+    ChainNotYetReceived,
     /// Cheque was already redeemed.
     ChequeAlreadyRedeemed,
+    /// YPX-022 §2.1.2a (KI#205): Nabla's `register_recall` answered
+    /// `CLAIMED` — the addressed receiver has registered an AUTHENTICATED
+    /// cheque claim (signed by the key the cheque is addressed to), so the
+    /// send was DELIVERED and there is nothing to recall. The claim is the
+    /// delivery terminal for as long as a recall is possible at all; a
+    /// receiver who claimed and never redeemed still holds a cheque that is
+    /// theirs. Sibling of `ChequeAlreadyRedeemed` (the post-redeem terminal).
+    RecallRefusedClaimed,
     /// Redeem succeeded but post-transaction registration incomplete.
     RedeemSuccessRegistrationPending,
     /// Local Core CL5 could not produce a valid redeem execution proof
@@ -101,6 +182,14 @@ pub enum ErrorCode {
     /// with `E_LAMBDA_CL5_PROOF_MISSING`. See `/tmp/axiom-cl5.log` for the
     /// rejection reason.
     RedeemLocalCl5Failed,
+    /// Fork Settlement W7e-a (spec R52c): the redeem's leg preimage, built by
+    /// Core's ONE constructor from the local CL5 run + the receiver's DECLARED
+    /// state, does not reproduce the redeem commitment the k validators
+    /// signed. The redeem itself is k-signed and committed, but the SDK
+    /// REFUSES to register an unverifiable leg at Nabla (its door would
+    /// refuse it anyway, RULE 5) — the link stays unregistered. Not
+    /// retryable: the same inputs rebuild the same leg.
+    RedeemLegUnverifiable,
 
     // ── Heal ────────────────────────────────────────────────────────────
     /// Wallet is healthy — nothing to heal.
@@ -109,6 +198,25 @@ pub enum ErrorCode {
     HealPartial,
     /// Heal failed — network unreachable during recovery.
     HealFailed,
+    /// KI#43: CLARA refused the heal because the healed-from state HIT the
+    /// monotonic consumed-state check (`consumed_already_txid_registered` /
+    /// `consumed_already_garbage`). Either the wallet genuinely already
+    /// advanced past this state (already healed / double-spent — nothing to
+    /// recover), or this is a consumed-bloom FALSE POSITIVE — which today is
+    /// NOT adjudicable (no exact record predates KI#43a) and permanently
+    /// blocks this wallet's heal. Distinct code so wallets/dashboards can
+    /// identify a KI#43-stranded wallet instead of seeing a generic heal
+    /// failure; when KI#43b (propagation-time rejection) lands, this is the
+    /// signal that routes into adjudication. Design:
+    /// `AXIOM_DESIGN_NablaAntiEntropy.md` §12.4.1.
+    HealConsumedCheckHit,
+    /// KI#43b: the consumed-check hit is being ADJUDICATED — the serving
+    /// hashmap node opened the §12.4.4 barrier (querying every recording
+    /// peer's exact record) and has no verdict yet. Retry shortly: the
+    /// verdict is cached node-side, so the retry gets either a clean heal
+    /// (bloom false positive proven) or the terminal
+    /// [`ErrorCode::HealConsumedCheckHit`].
+    HealAdjudicationPending,
 
     // ── Wallet lifecycle ────────────────────────────────────────────────
     /// Directory already exists at the given path.
@@ -129,8 +237,20 @@ pub enum ErrorCode {
     /// per Q3 of the StateMachine design — wait for the current
     /// Machine to finish before starting another.
     WalletBusy,
+    /// A resumable witness round is outstanding for this wallet. Building a
+    /// NEW transaction now would consume state the mesh may already have
+    /// spent (the saved round may have COMMITTED at the validators — YPX-016
+    /// replays their responses on resume). KI#112: proceeding here is what
+    /// stranded wallets. Call `resume_send()` (or let the round be discarded
+    /// by a verdict / WalletStateStale) before sending again.
+    PendingRoundOutstanding,
     /// Wallet was created by a newer SDK version.
     WalletVersionMismatch,
+    /// KI#216 INITIAL-ANCHOR: `initial_anchor()` was called on a wallet that
+    /// already has history (a state, a receipt, a balance). The anchor is the
+    /// wallet's self-made FIRST state and nothing else — a used wallet is
+    /// already key-anchored; use `heal()` for recovery.
+    WalletAlreadyAnchored,
     /// Recovery: provided wallet_secret does not match the stored
     /// one, so the caller cannot prove ownership of this wallet
     /// (and therefore cannot rotate its wallet_key). No state
@@ -246,6 +366,10 @@ impl ErrorCode {
             // Validators overloaded — back off and retry. Same hint
             // as NetworkTimeout from the SDK's perspective.
             NetworkCongested => Recovery::Retry,
+            // A validator answered with a verdict. Retrying the identical
+            // round replays the identical rejection, so the recovery hint
+            // is Heal (re-anchor), same family as WalletDrifted.
+            ValidatorRejected => Recovery::Heal,
             // S-ABR drift / mismatch — wallet is out of step with
             // validators' stored state. Heal is the canonical
             // recovery (self-send re-anchors the wallet). CLAUDE.md
@@ -271,6 +395,15 @@ impl ErrorCode {
             // the honest hint: the CALLER decides to re-initiate via
             // send_with_scar_passcode once consent arrives.
             ScarConsentRequired => Recovery::Fatal,
+            // Inherited origin registered but not yet settled — waits itself
+            // out (ForkSettlement §4, Q4). The canonical hint is Retry; the
+            // refusal site uses `inherited_sweep::scar_settling_error`, which
+            // carries the real seconds as `RetryAfter(N)`.
+            ScarSettling => Recovery::Retry,
+            // TVL (KI#227) — waits itself out. Canonical hint Retry; the refusal
+            // site (`send::tvl_wait_error`) carries RetryAfter(N) when it knows N.
+            TxVelocityWait => Recovery::Retry,
+            InsufficientOverlap => Recovery::Retry,
 
             // ── Redeem ───────────────────────────────────────────
             // Cheque ID not in store — user-input issue or stale
@@ -288,8 +421,18 @@ impl ErrorCode {
             // §4.6 verify didn't converge under `RequireConfirmed`.
             // Caller retries after a network round-trip.
             ChequeVerifyPending => Recovery::Retry,
+            // The round finalized at the validators; only the finalizer's
+            // chain-bearing reply is outstanding. Retryable BY DEFINITION —
+            // AXIOM has no deadline, the wallet is untouched, and the reply
+            // may already be in the inbox. Never Fatal: a waiting wallet is
+            // not a broken one (measured 2026-08-25, see the variant's doc).
+            ChainNotYetReceived => Recovery::Retry,
             // Cheque is already redeemed — show to user.
             ChequeAlreadyRedeemed => Recovery::Fatal,
+            // The cheque was CLAIMED by its addressed receiver — delivered;
+            // the recall can never succeed for this txid. Same class as
+            // ChequeAlreadyRedeemed: show the user, nothing to retry.
+            RecallRefusedClaimed => Recovery::Fatal,
             // Same shape as SendSuccessRegistrationPending: the
             // redeem TX succeeded at validators but the Nabla
             // register didn't confirm. complete_registration
@@ -300,6 +443,8 @@ impl ErrorCode {
             // outcome. Fatal: the user must resolve the cheque/state
             // problem (see /tmp/axiom-cl5.log), not retry.
             RedeemLocalCl5Failed => Recovery::Fatal,
+            // Deterministic rebuild — a retry produces the same leg.
+            RedeemLegUnverifiable => Recovery::Fatal,
 
             // ── Heal ─────────────────────────────────────────────
             // Wallet is healthy — no error to recover from. Show
@@ -312,6 +457,13 @@ impl ErrorCode {
             // Network unreachable during heal — same shape as
             // NetworkTimeout. Retry once network is back.
             HealFailed => Recovery::Retry,
+            // KI#43: the consumed-check hit is FINAL — the barrier either
+            // refused (real consumption / unclean recorder) or does not
+            // exist on this mesh. Fatal is the honest hint.
+            HealConsumedCheckHit => Recovery::Fatal,
+            // KI#43b: barrier in flight — the verdict lands within a tick
+            // or two; retry gets the answer.
+            HealAdjudicationPending => Recovery::Retry,
 
             // ── Wallet lifecycle ─────────────────────────────────
             // Directory collision — user picks a different path.
@@ -327,9 +479,12 @@ impl ErrorCode {
             // Single-flight enforcement — wait for the in-flight
             // Machine to finish.
             WalletBusy => Recovery::Retry,
+            // The recovery IS resume — surface that, not a blind retry.
+            PendingRoundOutstanding => Recovery::Retry,
             // Wallet file was written by a newer SDK. Show to user
             // — they need a newer SDK build.
             WalletVersionMismatch => Recovery::Fatal,
+            WalletAlreadyAnchored => Recovery::Fatal,
             // Wrong wallet_secret — show to user.
             WalletSecretMismatch => Recovery::Fatal,
             // Wrong current password — show to user.
@@ -503,3 +658,20 @@ impl SdkError {
 }
 
 pub type SdkResult<T> = Result<T, SdkError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ForkSettlement wave 5 test 12 — `ScarSettling` is a wait, never a
+    /// consent/heal/terminal state. Mutation: map it to `Fatal` → red.
+    #[test]
+    fn scar_settling_is_retry_after_and_not_terminal() {
+        let e = crate::inherited_sweep::scar_settling_error(42, 1);
+        assert_eq!(e.code, ErrorCode::ScarSettling);
+        assert_eq!(e.recovery, Recovery::RetryAfter(42));
+        assert!(e.message.contains("retry_after=42"), "Python sees only the message (A6): {}", e.message);
+        assert_eq!(ErrorCode::ScarSettling.canonical_recovery(), Recovery::Retry);
+        assert!(!ErrorCode::ScarSettling.is_wallet_terminal());
+    }
+}

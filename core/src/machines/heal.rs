@@ -2,20 +2,24 @@
 //! SendMachine with heal semantics: a `kind=Heal` self-send (`is_heal`
 //! bind) that either re-anchors a poisoned state (CLARA TX_HEAL,
 //! `burn_target = None`) or resolves a scarred FACT link (scar-burn,
-//! `burn_target = Some(tx_id)`). Receiver == sender for both (the
-//! depth-gate exemption is `is_heal && sender==receiver`).
+//! `burn_target = Some(tx_id)`). ~~Receiver == sender for both (the
+//! depth-gate exemption is `is_heal && sender==receiver`).~~
+//! ⚠ KI#241 F-2b (2026-10-01): a SCAR BURN is no longer a self-send —
+//! `ump::build_heal_transaction` builds it in the YPX-001 §1.5.4
+//! `BURN_ADDRESS` shape (`kind = Normal` on the wire; `cfg.kind` stays `Heal`
+//! for the round) so Nabla's provenance exit sees it; Core exempts it from the
+//! depth gate since F-9.4.
 //!
 //! Reuses the canonical builders ([`crate::ump::build_heal_transaction`],
 //! [`crate::ump::build_witness_request`]) and the genesis machine's shared
 //! response/register helpers — same typed-UMP-out / raw-CBOR-in pattern.
 //!
 //! v1 simplifications vs desktop `sdk/client/src/heal.rs` (documented, not silent):
-//! the Nabla register is **plain** (no `PartialBridgeReceipt` — the KI#5
-//! advance-on-proof for sub-quorum partials is a follow-up), validator
-//! selection is standard S-ABR (not heal-forward committer routing), and
-//! the CLARA register/attestation is left to the caller. The common cases
-//! (re-anchor a poisoned state, burn a scar) work; the partial-commit edge
-//! needs the bridge added.
+//! the Nabla register is **plain** (as on desktop: the KI#5 `PartialBridgeReceipt`
+//! was RETIRED and DELETED 2026-10-02 — a held head behind old_state is taken by
+//! Nabla's KI#68 adopt), validator selection is standard S-ABR (not heal-forward
+//! committer routing), and the CLARA register/attestation is left to the caller.
+//! The common cases (re-anchor a poisoned state, burn a scar) work.
 
 use alloc::format;
 use alloc::string::String;
@@ -38,6 +42,14 @@ pub struct HealValidator {
 /// Immutable inputs for a heal / burn round.
 #[derive(Debug, Clone)]
 pub struct HealConfig {
+    // §5.2.2c KI#132 — the wallet state this machine's registration announces.
+    // DECLARED, verified by Nabla against the k-signed `receipt.state_hash`.
+    pub declared_balance: u64,
+    pub declared_hibernation_until: u64,
+    pub declared_wall_clock_lock: u64,
+    pub declared_emission_claimed_epoch: u64, // §4.2a — the sixth §15 field, same rule as the lock
+    pub declared_stake_floor_until: u64, // ValidatorJoin §6b.13 — the seventh §15 field, same rule
+    pub declared_wallet_format: axiom_core_logic::types::WalletFormat, // §6b.13 — the format block
     pub private_key: Vec<u8>,
     pub public_key: Vec<u8>,
     pub address: String,
@@ -67,9 +79,17 @@ pub struct HealConfig {
     /// burn / first re-anchor); the stored lock on a `HalComplete` (Core's CL2
     /// requires the wallet to be hibernating to accept a completion).
     pub cl1_hibernation_until: u64,
+    /// §5.2.2c: the wallet's CURRENT `wall_clock_lock`, replayed alongside
+    /// `cl1_hibernation_until` for the same reason — `compute_state_hash` binds
+    /// BOTH, so declaring one without the other re-derives a hash that matches
+    /// no k-signed receipt and the round dies `E_STATE_NOT_ANCHORED`. `0` for
+    /// every wallet that never claimed a validator stake subsidy.
+    pub cl1_wall_clock_lock: u64,
     pub core_id: [u8; 32],
     pub last_receipt_cbor: Option<Vec<u8>>,
     pub fact_chain_cbor: Option<Vec<u8>>,
+    /// YP §26.17.6.5 B4 — see `SendConfig::fact_certificates`.
+    pub fact_certificates: Vec<axiom_core_logic::types::VBCProofBundle>,
     pub validators: Vec<HealValidator>,
     pub k: usize,
     pub blacklist: Vec<[u8; 32]>,
@@ -156,6 +176,34 @@ enum Phase {
     AwaitRegister,
     AwaitFactConfirm,
     Done,
+}
+
+/// Map a non-OK `RecallResponse.status` to the SDK error the caller sees —
+/// the ONE place the recall refusal vocabulary is read (native
+/// `nabla::register_recall` and this machine both call it).
+///
+/// `"CLAIMED"` (YPX-022 §2.1.2a, KI#205) is the authenticated cheque claim
+/// standing as the delivery terminal → `ErrorCode::RecallRefusedClaimed`.
+/// Every other refusal (`REDEEMED` / `NOT_REGISTERED` / `TOO_EARLY` /
+/// `TOO_LATE` / `CONFLICT` / `ALREADY_RECALLED` / `COMPLETED`) stays the
+/// generic fatal it always was, carrying the server's legible sentence
+/// verbatim. The wallet is untouched in every case.
+pub fn recall_refusal_error(status: &str, server_msg: &str) -> SdkError {
+    let text = if server_msg.is_empty() {
+        format!("register_recall refused: {status}")
+    } else {
+        format!("register_recall refused ({status}): {server_msg}")
+    };
+    if status == "CLAIMED" {
+        return SdkError::fatal(
+            ErrorCode::RecallRefusedClaimed,
+            format!(
+                "This cheque was CLAIMED by the receiver it is addressed to — the send was \
+                 delivered and there is nothing to recall. {text}"
+            ),
+        );
+    }
+    SdkError::fatal(ErrorCode::InternalError, text)
 }
 
 pub struct HealMachine {
@@ -245,10 +293,8 @@ impl HealMachine {
                 format!("recall: send tx decode: {e}"),
             ))?;
         let txid = axiom_core_logic::compute::compute_txid(&completed_send_tx);
-        let mut preimage = Vec::with_capacity(12 + 32);
-        preimage.extend_from_slice(b"AXIOM_RECALL");
-        preimage.extend_from_slice(&txid);
-        let digest = *blake3::hash(&preimage).as_bytes();
+        // KI#55 — the ONE SDK builder of the reservation digest (native shares it).
+        let digest = crate::send::recall_reservation_digest(&txid);
         let sk_bytes: [u8; 32] = self.cfg.private_key.as_slice().try_into().map_err(|_| {
             SdkError::fatal(ErrorCode::InternalError, "recall: private key not 32 bytes")
         })?;
@@ -286,6 +332,7 @@ impl HealMachine {
             &new_state,
             &self.accumulated_sigs,
             false,
+            0, // a heal is never a subsidy claim
         ) {
             Ok(m) => m,
             Err(_) => return self.finish(),
@@ -315,6 +362,10 @@ impl HealMachine {
             self.prev_receipts.clone(),
             self.cfg.cl1_balance,
             self.cfg.cl1_hibernation_until, // YPX-020: replay the wallet's current lock (§15 anchor)
+            self.cfg.cl1_wall_clock_lock,   // §5.2.2c: the anchor re-derives BOTH deadlines
+            self.cfg.declared_emission_claimed_epoch, // §4.2a: the sixth anchored field
+            self.cfg.declared_stake_floor_until, // §6b.13
+            self.cfg.declared_wallet_format, // §6b.13
             0,
             Vec::new(),
             self.sender_fact_chain.clone(),
@@ -328,6 +379,10 @@ impl HealMachine {
             // YPX-022: the Nabla-stamped attestation on a recall round —
             // Core CL2 hard-rejects a kind=Recall witness request without it.
             self.recall_attestation.clone(),
+            None, // fob_claim_attestation — not a fee claim
+            None, // claimant_vbc — not a subsidy claim (§5.2.2b)
+            None, // vbc_request — heal is not a certificate request,
+            self.cfg.fact_certificates.clone(),
         );
         let payload = match crate::ump::witness_request_to_ump(&req) {
             Ok(b) => b,
@@ -348,6 +403,27 @@ impl HealMachine {
         StepResult::Yield(IoRequest::StorageList { path: self.cfg.inbox_new.clone() })
     }
 
+
+    /// YPX-022 RECALL: serde-CBOR of the built transaction — `Some` from the
+    /// moment the tx is signed, so it is readable on success AND on failure.
+    ///
+    /// ⚠ A HEAL / HAL RE-ANCHOR / SCAR-BURN IS A SELF-TRANSACTION, so it writes TWO FACT links under one
+    /// txid (YPX-001 §1.2.1) — the only shape on which KI#189's
+    /// `unresolved_target_index` differs from a plain first-match. Until
+    /// 2026-09-17 NOTHING retained these transactions on either the native or
+    /// the browser path, so that case could not be recalled at all, let alone
+    /// tested: `last_send_tx_cbor` was added (2026-07-04) purely to feed one
+    /// soak flag from `send()`, and the flag was itself dead for three weeks
+    /// (KI#194). The owner's ruling 2026-09-17: "recall should work for
+    /// self-transaction". Mirrors `SendMachine::built_tx_cbor`; the driver
+    /// stashes it via `wallet.set_last_send_tx_cbor()` / `stashLastSendTx`.
+    pub fn built_tx_cbor(&self) -> Option<alloc::vec::Vec<u8>> {
+        let tx = self.tx.as_ref()?;
+        let mut buf = alloc::vec::Vec::new();
+        ciborium::into_writer(tx, &mut buf).ok()?;
+        Some(buf)
+    }
+
     fn finish(&mut self) -> StepResult<HealOutcome> {
         // YPX-022: a recall's value is sourced from the stuck cheque
         // server-side — NO fresh debit (genesis-claim shape; the later
@@ -366,6 +442,8 @@ impl HealMachine {
             self.epoch,
             self.cfg.kind == TxKind::HalReanchor,
             self.cfg.kind == TxKind::Recall,
+            self.cfg.kind == TxKind::ValidatorFoundationStakeClaim,
+            self.cfg.kind == TxKind::ValidatorCommunityStakeClaim,
             // Dev-wallet gate: same is_dev_wallet check Core applies to sender_wallet_id
             // (== this wallet's address for a self-send) → §15 lock-step. Public → full window.
             axiom_core_logic::wallet_id::is_dev_wallet(&self.cfg.address),
@@ -462,10 +540,7 @@ impl Machine for HealMachine {
                         self.phase = Phase::AwaitEpoch;
                         StepResult::Yield(IoRequest::Now)
                     }
-                    Some(r) => Self::fatal(format!(
-                        "register_recall refused: {} {}",
-                        r.status, r.error
-                    )),
+                    Some(r) => StepResult::Err(recall_refusal_error(&r.status, &r.error)),
                     None => {
                         self.recall_idx += 1;
                         if self.recall_idx < self.cfg.nabla_tcp_addresses.len() {
@@ -509,9 +584,16 @@ impl Machine for HealMachine {
                 let mut seed = Vec::with_capacity(16);
                 seed.extend_from_slice(&self.nonce.to_le_bytes());
                 seed.extend_from_slice(&self.epoch.to_le_bytes());
-                let idxs = crate::send::select_validators(
-                    &available, None, false, self.cfg.k, &prev_ids, &self.cfg.blacklist, &seed,
-                );
+                let idxs = match crate::send::select_validators(
+                    &available, None, false, self.cfg.k, &prev_ids, &self.cfg.blacklist,
+                    &[], // reachability ordering: none in the WASM machines (CarrierBoundary §4.6 is client-side)
+                    &seed,
+                ) {
+                    Ok(i) => i,
+                    Err(sf) => return Self::fatal(alloc::format!(
+                        "heal: S-ABR overlap shortfall — {} of {} previous witnesses reachable (KI#101)",
+                        sf.reachable, sf.required)),
+                };
                 self.selected =
                     idxs.iter().filter_map(|&i| self.cfg.validators.get(i).cloned()).collect();
                 if self.selected.len() < self.cfg.k {
@@ -548,57 +630,52 @@ impl Machine for HealMachine {
                     }
                 }
 
-                // The wasm CL1 builder (`cl1_inputs.rs`) reconstructs TxKind
-                // ONLY from the bool discriminators and ignores `kind` — a raw
-                // serde_json::to_vec(&tx) therefore CL1-validates every heal-
-                // family self-send as TxKind::Normal → SelfSendRejected →
-                // "CL1 produced empty proof". Mirror genesis's
-                // build_cl1_tx_json: inject the discriminator matching the
-                // kind (live-env gate failure, 2026-07-07;
-                // [[feedback_strict_dispatch_audits_call_sites]]).
-                let tx_json = {
-                    let mut v = match serde_json::to_value(&tx) {
-                        Ok(v) => v,
-                        Err(e) => return Self::fatal(format!("heal: tx to json: {e}")),
-                    };
-                    if let Some(obj) = v.as_object_mut() {
-                        let flag = match self.cfg.kind {
-                            TxKind::HalReanchor => Some("is_hal_reanchor"),
-                            TxKind::Recall => Some("is_recall"),
-                            TxKind::Heal => Some("is_heal"),
-                            _ => None,
-                        };
-                        if let Some(f) = flag {
-                            obj.insert(f.into(), serde_json::Value::Bool(true));
-                        }
-                    }
-                    match serde_json::to_vec(&v) {
-                        Ok(j) => j,
-                        Err(e) => return Self::fatal(format!("heal: tx json: {e}")),
-                    }
-                };
+                // The typed `Transaction` rides `RunCl1` (KI#242); `kind` is a
+                // field of it.
+                //
+                // ⚠ History (still the lesson): this site once INJECTED a bool
+                // discriminator matching the kind into a JSON `tx_json`, because
+                // the wasm CL1 builder rebuilt TxKind from bools ONLY and ignored
+                // `kind`: a raw `serde_json::to_vec(&tx)` CL1-validated every
+                // heal-family self-send as `Normal` → `SelfSendRejected` → "CL1
+                // produced empty proof", which broke browser HEAL, HAL re-anchor
+                // and RECALL identically (live-env gate, 2026-07-07). It was the
+                // FIFTH bool site the 2026-09-07 census MISSED. There is no JSON
+                // left to re-express anything in.
+                //
                 // CL1 anchors on the consumed state: balance=cl1_balance,
-                // state_id=consumed, wallet_seq=tx_seq−1.
-                let state = serde_json::json!({
-                    "public_key": self.cfg.public_key,
-                    "balance": self.cfg.cl1_balance,
-                    "state_id": self.cfg.consumed_state_id.as_slice(),
-                    "wallet_seq": self.cfg.wallet_seq.saturating_sub(1),
+                // state_id=consumed, wallet_seq=tx_seq−1. Typed: every §15 field
+                // is a compile-time obligation here (was a `json!` map whose
+                // missing keys Core's serde defaults filled with 0).
+                let current_state = axiom_core_logic::types::WalletState {
+                    public_key: self.cfg.public_key.clone(),
+                    balance: self.cfg.cl1_balance,
+                    state_id: self.cfg.consumed_state_id,
+                    wallet_seq: self.cfg.wallet_seq.saturating_sub(1),
+                    auth_hash: None,
+                    wallet_id: None,
+                    group_members: None,
                     // YPX-020: replay the prior hibernation deadline so §15
                     // re-derives the witnessed hash. 0 on a first re-anchor;
                     // the stored lock on a HalComplete (Core CL2 requires the
                     // wallet to BE hibernating to accept the completion).
-                    "hibernation_until": self.cfg.cl1_hibernation_until,
-                });
-                let state_json = serde_json::to_vec(&state).unwrap_or_else(|_| b"null".to_vec());
+                    hibernation_until: self.cfg.cl1_hibernation_until,
+                    // §5.2.2c + §4.2a — the same anchored pair the witness request declares.
+                    wall_clock_lock: self.cfg.cl1_wall_clock_lock,
+                    emission_claimed_epoch: self.cfg.declared_emission_claimed_epoch,
+                    // ValidatorJoin §6b.13 — anchored too; mandatory on `WalletState`.
+                    stake_floor_until: self.cfg.declared_stake_floor_until,
+                    wallet_format: self.cfg.declared_wallet_format,
+                };
 
-                self.tx = Some(tx);
+                self.tx = Some(tx.clone());
                 self.phase = Phase::AwaitCl1;
                 StepResult::Yield(IoRequest::RunCl1 {
-                    tx_json,
-                    current_state_json: state_json,
-                    prev_receipts_json: self.cfg.last_receipt_cbor.clone(),
-                    fact_chain_json: self.cfg.fact_chain_cbor.clone(),
+                    transaction: alloc::boxed::Box::new(tx),
+                    current_state: Some(current_state),
+                    prev_receipts_cbor: self.cfg.last_receipt_cbor.clone(),
+                    fact_chain_cbor: self.cfg.fact_chain_cbor.clone(),
+                    fact_certificates: self.cfg.fact_certificates.clone(),
                     client_private_key: self.cfg.private_key.clone(),
                 })
             }
@@ -704,11 +781,17 @@ impl Machine for HealMachine {
                     if self.cfg.nabla_tcp_addresses.is_empty() {
                         return self.finish();
                     }
+                    // ForkSettlement wave 2a — the heal tx's leg.
+                    let leg = match self.tx.as_ref().map(axiom_core_logic::nabla_wire::LegPreimage::send_of) {
+                        Some(Ok(l)) => l,
+                        _ => return Self::fatal("heal: no register leg (tx missing or client_pk not 32 bytes)"),
+                    };
                     self.register_msg = match build_register_message(
                         &self.cfg.public_key,
                         &self.cfg.address,
                         &self.txid,
                         &self.receipt_cbor,
+                        &leg,
                         0, // heal/HAL/recall self-sends: fee-empty receipts
                         &self.cfg.consumed_state_id,
                         &self.produced_state_id,
@@ -716,7 +799,18 @@ impl Machine for HealMachine {
                         false, // not genesis claim
                         self.cfg.kind == TxKind::HalReanchor, // YPX-020: Nabla stamps the lock
                         self.cfg.kind == TxKind::Recall, // YPX-022: same stamp block, recall window,
-                        None, // heal register is never a burn
+                        // KI#241 F-2b: a scar burn (BURN_ADDRESS shape) names its
+                        // target so Nabla records it BURNED (YPX-001 §1.5.1a).
+                        self.cfg.burn_target.filter(|_| self.cfg.kind == TxKind::Heal),
+                        &self.cfg.private_key, // KI#46: sign the client state-sig
+                        // KI#132: the state this registration announces — verified by
+                        // Nabla against the k-signed receipt.state_hash.
+                        self.cfg.declared_balance,
+                        self.cfg.declared_hibernation_until,
+                        self.cfg.declared_wall_clock_lock,
+                        self.cfg.declared_emission_claimed_epoch,
+                        self.cfg.declared_stake_floor_until, // §6b.13
+                        self.cfg.declared_wallet_format, // §6b.13
                     ) {
                         Ok(m) => m,
                         Err(e) => return StepResult::Err(e),
@@ -808,6 +902,61 @@ mod tests {
     use axiom_core_logic::types::{TxKind, WitnessRequest};
     use ed25519_dalek::SigningKey;
 
+    /// YPX-022 §2.1.2a (KI#205): a `CLAIMED` recall refusal surfaces as the
+    /// typed `RecallRefusedClaimed`, Fatal, with the server's sentence kept;
+    /// the older refusal vocabulary is untouched (generic fatal). Mutation:
+    /// drop the `"CLAIMED"` arm in `recall_refusal_error` → red.
+    #[test]
+    fn ki205_recall_status_claimed_parses_to_typed_refusal() {
+        let e = recall_refusal_error("CLAIMED", "claimed by the addressed receiver at tick 42");
+        assert_eq!(e.code, ErrorCode::RecallRefusedClaimed);
+        assert_eq!(e.recovery, crate::errors::Recovery::Fatal);
+        assert!(e.message.contains("CLAIMED"), "{}", e.message);
+        assert!(e.message.contains("claimed by the addressed receiver at tick 42"), "{}", e.message);
+        // Same class as its sibling terminal.
+        assert_eq!(
+            ErrorCode::RecallRefusedClaimed.canonical_recovery(),
+            ErrorCode::ChequeAlreadyRedeemed.canonical_recovery(),
+        );
+        for other in ["REDEEMED", "TOO_EARLY", "TOO_LATE", "NOT_REGISTERED", "CONFLICT", "ALREADY_RECALLED"] {
+            let e = recall_refusal_error(other, "");
+            assert_eq!(e.code, ErrorCode::InternalError, "{other} must stay the generic refusal");
+            assert!(e.message.contains(other));
+        }
+    }
+
+    /// The machine itself routes a CLAIMED `RecallResponse` through the same
+    /// helper — the typed code reaches the WASM caller, not a stringly fatal.
+    #[test]
+    fn ki205_machine_recall_claimed_is_typed() {
+        use axiom_core_logic::nabla_wire::WireMessage;
+        use axiom_core_logic::wire_client::RecallResponse;
+        let completed = Transaction { consumed_state_id: [3u8; 32], amount: 777, ..Default::default() };
+        let mut completed_cbor = Vec::new();
+        ciborium::into_writer(&completed, &mut completed_cbor).unwrap();
+        let mut c = cfg_kind(None, false, TxKind::Recall, 0);
+        c.reference = "recall".into();
+        c.nabla_tcp_addresses = alloc::vec!["nabla0".to_string()];
+        c.recall_send_tx_cbor = Some(completed_cbor);
+        let mut m = HealMachine::new(c);
+        // Start → recall register request goes out.
+        match m.step(None) {
+            StepResult::Yield(IoRequest::NablaTcp { .. }) => {}
+            other => panic!("expected the recall register, got {other:?}"),
+        }
+        let resp = WireMessage::RecallResponse(RecallResponse {
+            status: "CLAIMED".into(),
+            attestation: None,
+            error: "claimed by the addressed receiver".into(),
+        });
+        let mut b = Vec::new();
+        ciborium::into_writer(&resp, &mut b).unwrap();
+        match m.step(Some(IoResult::NablaTcp(Ok(b)))) {
+            StepResult::Err(e) => assert_eq!(e.code, ErrorCode::RecallRefusedClaimed),
+            other => panic!("expected the typed CLAIMED refusal, got {other:?}"),
+        }
+    }
+
     fn dummy_ws(id: u8) -> WitnessSig {
         WitnessSig {
             validator_id: [id; 32], validator_pk: vec![id], vbc_bundle: None,
@@ -852,9 +1001,17 @@ mod tests {
             _ => "heal".into(),
         };
         HealConfig {
+            fact_certificates: Vec::new(),
+            declared_balance: 0,
+            declared_hibernation_until: 0,
+            declared_wall_clock_lock: 0,
+            declared_emission_claimed_epoch: 0,
+            declared_stake_floor_until: 0,
+            declared_wallet_format: axiom_core_logic::types::WalletFormat::CURRENT,
             private_key: sk.to_bytes().to_vec(),
             public_key: pk.to_vec(),
-            address: "alice@axiom/aaaa".into(),
+            // KI#150: a real Standard-tier id — the register derives its class from it.
+            address: axiom_core_logic::wallet_id::generate_wallet_id("alice@axiom.internal", "42", &pk).unwrap(),
             consumed_state_id: [9u8; 32],
             wallet_seq: 4,
             cl1_balance: 1_000,
@@ -863,6 +1020,7 @@ mod tests {
             burn_target,
             kind,
             cl1_hibernation_until,
+            cl1_wall_clock_lock: 0, // §5.2.2c — these fixtures hold no validator stake
             core_id: [0u8; 32],
             last_receipt_cbor: None,
             fact_chain_cbor: None,
@@ -969,6 +1127,11 @@ mod tests {
         assert!(o.clear_clara);
     }
 
+    /// KI#241 F-2b — the browser scar burn is the YPX-001 §1.5.4 shape
+    /// (`BURN_ADDRESS`, wire kind `Normal`, target set) — what Nabla's
+    /// provenance exit recognises. ⚠ Was pinned as a `kind=Heal` self-send.
+    /// MUTATION (run 2026-10-01): drop the `scar_burn` branch in
+    /// `ump::build_heal_transaction` ⇒ RED.
     #[test]
     fn burn_sets_target_and_does_not_clear_clara() {
         let mut m = HealMachine::new(cfg(Some([0x5a; 32]), false));
@@ -980,8 +1143,10 @@ mod tests {
                 let env = UmpEnvelope::from_cbor(&payload).unwrap();
                 let inner = match env { UmpEnvelope::Plain { ump_bytes } => ump_bytes, _ => panic!() };
                 let req: WitnessRequest = ciborium::from_reader(inner.as_slice()).unwrap();
-                assert_eq!(req.transaction.kind, TxKind::Heal);
+                assert_eq!(req.transaction.kind, TxKind::Normal);
+                assert_eq!(req.transaction.receiver_wallet_id, axiom_core_logic::types::BURN_ADDRESS);
                 assert_eq!(req.transaction.burn_target_tx_id, Some([0x5a; 32]));
+                assert!(axiom_core_logic::fact::burn_target_is_authorized(&req.transaction));
             }
             other => panic!("expected deliver, got {other:?}"),
         }
@@ -1045,29 +1210,30 @@ mod tests {
             "HAL bind must change the signed message vs plain heal");
         assert_eq!(hal_tx.kind, TxKind::HalReanchor);
     }
-    /// Live-gate regression (2026-07-07): the CL1 `tx_json` of every
-    /// heal-family kind must carry its bool discriminator — the wasm CL1
-    /// builder reconstructs TxKind from the bools ONLY (ignores `kind`), so
-    /// a raw serde tx JSON validates as Normal → SelfSendRejected. Broke
-    /// browser HEAL, HAL re-anchor, and RECALL identically. (The recall-kind
-    /// assertion lives in `recall_round_registers_first_and_carries_attestation`
-    /// — a recall round starts with the Nabla reservation stage, so it can't
-    /// run through this plain loop.)
+    /// Live-gate regression (2026-07-07): the CL1 transaction (was `tx_json`) of every heal-family
+    /// kind must carry its KIND. Without it the round CL1-validates as `Normal`
+    /// → `SelfSendRejected` → "CL1 produced empty proof", which broke browser
+    /// HEAL, HAL re-anchor and RECALL identically. (The recall assertion lives in
+    /// `recall_round_registers_first_and_carries_attestation` — a recall round
+    /// starts with the Nabla reservation stage, so it cannot run this plain loop.)
+    ///
+    /// Asserts the kind survives into a typed `Transaction`, not that a bool key
+    /// is present: the bools are gone (2026-09-07) and the property the CL1
+    /// builder depends on was always the kind, never the spelling.
     #[test]
-    fn cl1_tx_json_carries_kind_discriminator_for_all_heal_kinds() {
-        for (kind, flag) in [
-            (TxKind::Heal, "is_heal"),
-            (TxKind::HalReanchor, "is_hal_reanchor"),
-        ] {
+    fn cl1_transaction_carries_the_kind_for_all_heal_kinds() {
+        for kind in [TxKind::Heal, TxKind::HalReanchor] {
             let mut c = cfg_kind(None, false, kind.clone(), 0);
             c.reference = "x".into();
             let mut m = HealMachine::new(c);
             let _ = m.step(None);
             let _ = m.step(Some(IoResult::Now(99)));
             match m.step(Some(IoResult::Random(alloc::vec![1u8; 8]))) {
-                StepResult::Yield(IoRequest::RunCl1 { tx_json, .. }) => {
-                    let v: serde_json::Value = serde_json::from_slice(&tx_json).unwrap();
-                    assert_eq!(v[flag], true, "{flag} missing from CL1 tx_json");
+                StepResult::Yield(IoRequest::RunCl1 { transaction, .. }) => {
+                    assert_eq!(transaction.kind, kind,
+                        "{kind:?} was lost in the CL1 transaction — it read as {:?}, and a \
+                         heal-family self-send that CL1-validates as Normal dies \
+                         SelfSendRejected with 'CL1 produced empty proof'.", transaction.kind);
                 }
                 other => panic!("expected RunCl1 for {kind:?}, got {other:?}"),
             }
@@ -1208,15 +1374,14 @@ mod tests {
         }
 
         // (2) standard round; the CL1 tx must carry the pinned amount AND the
-        // kind discriminator (live-gate regression 2026-07-07 — the wasm CL1
-        // builder ignores `kind`; without the bool the recall CL1-validates
-        // as Normal and dies SelfSendRejected).
+        // kind (live-gate regression 2026-07-07 — without it the recall
+        // CL1-validates as Normal and dies SelfSendRejected).
         let _ = m.step(Some(IoResult::Now(99)));
         match m.step(Some(IoResult::Random(alloc::vec![1u8; 8]))) {
-            StepResult::Yield(IoRequest::RunCl1 { tx_json, .. }) => {
-                let v: serde_json::Value = serde_json::from_slice(&tx_json).unwrap();
-                assert_eq!(v["amount"], 777, "tx amount must be the attestation pin");
-                assert_eq!(v["is_recall"], true, "CL1 tx_json must carry is_recall");
+            StepResult::Yield(IoRequest::RunCl1 { transaction, .. }) => {
+                assert_eq!(transaction.amount, 777, "tx amount must be the attestation pin");
+                assert_eq!(transaction.kind, TxKind::Recall,
+                    "CL1 transaction must carry kind=Recall; it read as {:?}", transaction.kind);
             }
             other => panic!("expected RunCl1, got {other:?}"),
         }
@@ -1258,6 +1423,40 @@ mod tests {
         assert_eq!(rc.recalled_txid, txid);
         assert_eq!(rc.amount, 777);
         assert_eq!(rc.recall_tick, 42);
+    }
+
+    /// KI#55 step-0 anchor (kept as the round-trip after the refactor): the
+    /// machine's RecallRequest signature verifies over the ONE builder's digest
+    /// (`send::recall_reservation_digest(compute_txid(tx))`) — the inline preimage
+    /// it carried before KI#55 was byte-identical (measured, not inferred).
+    /// MUTATION (run 2026-10-02): the machine signs `txid` with a one-byte-off
+    /// tag ⇒ red.
+    #[test]
+    fn ki55_recall_request_signs_the_one_builders_digest() {
+        use axiom_core_logic::nabla_wire::WireMessage;
+        use axiom_core_logic::types::Transaction;
+        use ed25519_dalek::Verifier;
+        let completed = Transaction { consumed_state_id: [3u8; 32], amount: 777, ..Default::default() };
+        let mut completed_cbor = Vec::new();
+        ciborium::into_writer(&completed, &mut completed_cbor).unwrap();
+        let txid = axiom_core_logic::compute::compute_txid(&completed);
+        let mut c = cfg_kind(None, false, TxKind::Recall, 0);
+        c.nabla_tcp_addresses = alloc::vec!["nabla0".to_string()];
+        c.recall_send_tx_cbor = Some(completed_cbor);
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(
+            &c.public_key.as_slice().try_into().unwrap()).unwrap();
+        let mut m = HealMachine::new(c);
+        let payload = match m.step(None) {
+            StepResult::Yield(IoRequest::NablaTcp { payload, .. }) => payload,
+            other => panic!("expected recall NablaTcp first, got {other:?}"),
+        };
+        let r = match ciborium::from_reader::<WireMessage, _>(payload.as_slice()).unwrap() {
+            WireMessage::RecallRequest(r) => r,
+            other => panic!("expected RecallRequest, got {other:?}"),
+        };
+        let sig = ed25519_dalek::Signature::from_slice(&r.sender_sig).unwrap();
+        vk.verify(&crate::send::recall_reservation_digest(&txid), &sig)
+            .expect("the machine signs the ONE builder's recall digest");
     }
 
     /// YPX-022: the SDK-built recall tx must verify under CORE's own

@@ -76,6 +76,46 @@ pub fn register_ack_oods_cbor(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Fork Settlement W7e — the `provenance` of a successful `RegisterAck`
+/// body (`RegistrationAck.provenance`, serde external tagging in CBOR:
+/// `"Ok"` | `"Wait"` | `{"Held": [txid…]}`, a txid being a 32-byte array of
+/// integers or a byte string). `None` when the field is absent or malformed
+/// (a node that does not report it) — never guessed as `Ok`. Native reads it
+/// from the body it already holds; the machines via
+/// [`register_ack_provenance`].
+pub fn provenance_of_ack_body(body: &[(Value, Value)]) -> Option<crate::types::NablaProvenance> {
+    use crate::types::NablaProvenance as P;
+    let (_, v) = body.iter().find(|(k, _)| k.as_text() == Some("provenance"))?;
+    match v {
+        Value::Text(t) if t == "Ok" => Some(P::Ok),
+        Value::Text(t) if t == "Wait" => Some(P::Wait),
+        Value::Map(m) => {
+            let (_, list) = m.iter().find(|(k, _)| k.as_text() == Some("Held"))?;
+            let mut out = Vec::new();
+            for item in list.as_array()? {
+                let bytes: Vec<u8> = match item {
+                    Value::Bytes(b) => b.clone(),
+                    Value::Array(a) => a
+                        .iter()
+                        .map(|x| x.as_integer().and_then(|i| u8::try_from(i).ok()))
+                        .collect::<Option<Vec<u8>>>()?,
+                    _ => return None,
+                };
+                out.push(<[u8; 32]>::try_from(bytes.as_slice()).ok()?);
+            }
+            Some(P::Held(out))
+        }
+        _ => None,
+    }
+}
+
+/// [`provenance_of_ack_body`] over raw response bytes — `None` when the bytes
+/// are not a successful `RegisterAck`.
+pub fn register_ack_provenance(bytes: &[u8]) -> Option<crate::types::NablaProvenance> {
+    let v: Value = ciborium::from_reader(bytes).ok()?;
+    provenance_of_ack_body(register_ack_body(&v)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +132,36 @@ mod tests {
         let mut buf = Vec::new();
         ciborium::into_writer(&top, &mut buf).unwrap();
         buf
+    }
+
+    fn register_ack_with(provenance: Value) -> Vec<u8> {
+        let body = Value::Map(vec![
+            (Value::Text("wallet_id".into()), Value::Bytes(vec![0u8; 32])),
+            (Value::Text("provenance".into()), provenance),
+        ]);
+        let top = Value::Map(vec![(Value::Text("RegisterAck".into()), body)]);
+        let mut buf = Vec::new();
+        ciborium::into_writer(&top, &mut buf).unwrap();
+        buf
+    }
+
+    /// Fork Settlement W7e — the ack's `provenance` in Nabla's serde shape
+    /// (`[u8; 32]` = an array of 32 integers). Mutations: drop the Held arm /
+    /// read Held as Ok → red.
+    #[test]
+    fn register_ack_provenance_ok_wait_held() {
+        use crate::types::NablaProvenance as P;
+        let txid = |b: u8| Value::Array((0..32).map(|_| Value::Integer(b.into())).collect());
+        let held = Value::Map(vec![(Value::Text("Held".into()), Value::Array(vec![txid(7), txid(9)]))]);
+        assert_eq!(register_ack_provenance(&register_ack_with(held)),
+            Some(P::Held(vec![[7u8; 32], [9u8; 32]])));
+        let bytes_form = Value::Map(vec![(Value::Text("Held".into()),
+            Value::Array(vec![Value::Bytes(vec![3u8; 32])]))]);
+        assert_eq!(register_ack_provenance(&register_ack_with(bytes_form)), Some(P::Held(vec![[3u8; 32]])));
+        assert_eq!(register_ack_provenance(&register_ack_with(Value::Text("Wait".into()))), Some(P::Wait));
+        assert_eq!(register_ack_provenance(&register_ack_with(Value::Text("Ok".into()))), Some(P::Ok));
+        assert_eq!(register_ack_provenance(&register_ack()), None, "absent = not reported, never Ok");
+        assert_eq!(register_ack_provenance(&register_rejected()), None);
     }
 
     fn register_rejected() -> Vec<u8> {

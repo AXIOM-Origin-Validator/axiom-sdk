@@ -70,6 +70,11 @@ pub(crate) fn build_fact_confirm_request(
     new_state: &[u8; 32],
     witness_sigs: &[WitnessSig],
     is_genesis_claim: bool,
+    // §5.2.3 — the SUBSIDY TIER this claim is for (0 = ordinary genesis
+    // airdrop). See the block at `stake_claim_tier` below: this leg is where the
+    // pool grant fires, so a hardcoded 0 makes a tier-2/3 claim a SILENT NO-OP
+    // at the pool while the transaction succeeds.
+    stake_claim_tier: u8,
 ) -> Result<Vec<u8>, SdkError> {
     use axiom_core_logic::nabla_wire::WireMessage;
     use axiom_core_logic::wire_client::{RegisterReceipt, RegisterReceiptSig, RegisterRequest};
@@ -105,6 +110,23 @@ pub(crate) fn build_fact_confirm_request(
         old_state: *old_state,
         supplemental: true,
         is_genesis_claim,
+        // §5.2.3 — THE POOL GRANT FIRES ON THIS LEG (Nabla's
+        // `fact_confirm_core`), so the tier must be REAL here.
+        //
+        // ⚠ This was hardcoded `0`, and the comment that stood here ended: "If a
+        // browser claim path is ever built, this must carry the tier or the
+        // claim silently no-ops at the pool while the transaction succeeds."
+        // That browser claim path is now being built (2026-09-07, the owner: the
+        // wallet client offers a stake claim in its special-features section,
+        // Foundation or Bootstrap, and the user copies the wallet to the
+        // validator). So the prediction is honoured rather than rediscovered:
+        // the tier is threaded in.
+        //
+        // The same hardcoded-0 mistake was made once on the NATIVE fact-confirm
+        // leg and is recorded in the 2026-09-02 handoff — it "would have made
+        // every claim a silent no-op at the pool while the transaction
+        // succeeded". Two occurrences, one shape.
+        stake_claim_tier,
         receipt: Some(receipt),
     });
 
@@ -441,7 +463,7 @@ mod tests {
             *h.finalize().as_bytes()
         };
         let mut h = blake3::Hasher::new();
-        h.update(b"AXIOM_FACT_CONFIRM_V2");
+        h.update(b"AXIOM_FACT_CONFIRM");
         h.update(&tx_hash);
         h.update(new);
         h.update(&committed_at_tick.to_le_bytes());
@@ -470,7 +492,8 @@ mod tests {
             ws_with_receipt_sig(2, Some(vec![2u8; 64])),
             ws_with_receipt_sig(3, None), // no receipt_signature → skipped
         ];
-        let bytes = build_fact_confirm_request(&pk, &[7u8; 32], &[8u8; 32], &sigs, true).unwrap();
+        // tier 0 — an ordinary genesis airdrop, not a subsidy claim.
+        let bytes = build_fact_confirm_request(&pk, &[7u8; 32], &[8u8; 32], &sigs, true, 0).unwrap();
         let msg: WireMessage = ciborium::from_reader(bytes.as_slice()).unwrap();
         match msg {
             WireMessage::FactConfirmRequest(req) => {

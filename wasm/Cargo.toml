@@ -13,15 +13,16 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 axiom-sdk-core = { path = "../core", default-features = false }
-axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a", default-features = false }
-axiom-denomination = { git = "https://github.com/AXIOM-Origin-Validator/axiom-lib", tag = "lib-v3.3.0" }
+axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-d1e5cb67", default-features = false }
+axiom-denomination = { git = "https://github.com/AXIOM-Origin-Validator/axiom-lib", tag = "lib-v3.7.1" }
 
 # In-browser Core execution (CL1/CL5). The SAME canonical ELF every client
 # runs, executed by the WASM-compiled RISC-V interpreter — see
 # docs/AXIOM_DESIGN_WasmClient.md §2. `wasm` = riscv-interpreter + spin,
 # validator-only state stripped. default-features off keeps cranelift-JIT
 # (native-only) out of the WASM build.
-axiom-dmap-vm = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a", default-features = false, features = ["wasm"] }
+# disable-audit: browser client is not a validator — no self-audit (see sdk/client note).
+axiom-dmap-vm = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-d1e5cb67", default-features = false, features = ["wasm", "disable-audit"] }
 # no_std Mutex for the process-global AVM handle (browser is single-threaded).
 spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex"] }
 
@@ -53,10 +54,13 @@ getrandom = { version = "0.2", features = ["js"] }
 wasm-bindgen-test = "0.3"
 
 [features]
-# Pre-mainnet builds default to dev-mode so the G1 wallet-identity compile
-# guard does not fire. Disable explicitly for mainnet release builds:
-#   cargo build --release --no-default-features
-default = ["dev-mode"]
+# ⚠ KI#240 (2026-10-02): NO `default = ["dev-mode"]`. It made EVERY web-wallet
+# build dev — a ceremony-keyed tree shipped a DEV wasm beside a REAL ELF (the
+# KI#240 split), whatever apps/webclient/build.sh asked the rule for. The tuning
+# profile is passed ONLY by scripts/build_profile.py (`--features axiom-sdk-wasm`:
+# core dev-mode on a dev-keyed tree, nothing on a ceremony tree), and
+# `build_profile.py --check-manifests` fails a deployable crate whose defaults
+# name `dev-mode`.
 dev-mode = ["axiom-sdk-core/dev-mode", "axiom-core-logic/dev-mode"]
 # Genesis claim flow. NEVER enable in production browser builds.
 test-genesis = ["axiom-sdk-core/test-genesis"]

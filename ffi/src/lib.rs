@@ -402,12 +402,32 @@ pub struct ResumableSendRow {
 /// (Pre-fix these shipped the raw tick counts, making the countdown
 /// `TICK_INTERVAL_SECS`× too short.) Display-only (see [`RecallWindow`]); Nabla
 /// re-checks under lock and stays the authority.
+/// KI#240 — the core/logic tuning profile this library was compiled with, as the
+/// greppable marker (`version::TUNING_PROFILE_MARKER`). ⚠ Never spell the
+/// marker literally in a doc comment here: binding generators embed docs in the
+/// artifact, and a literal would plant a marker the code did not compile. Exporting it is
+/// what puts the marker's BYTES into the shipped `.a` / `.dylib` (an unused
+/// `&str` const emits nothing), so `scripts/build_profile.py verify` can measure
+/// the macOS wallet's SDK against the ELF. Read-only, not protocol surface.
+#[uniffi::export]
+pub fn sdk_tuning_profile() -> String {
+    axiom_core_logic::version::TUNING_PROFILE_MARKER.to_string()
+}
+
 #[uniffi::export]
 pub fn recall_window() -> RecallWindow {
     RecallWindow {
         low_secs: axiom_core_logic::types::RECALL_INIT_WINDOW_LOW.to_secs(),
         high_secs: axiom_core_logic::types::RECALL_INIT_WINDOW_HIGH.to_secs(),
     }
+}
+
+/// One validator a seed told us about (YPX-008 VSP `known_validators`).
+#[derive(Clone, uniffi::Record)]
+pub struct DiscoveredValidatorRow {
+    pub name: String,
+    /// Its `email:` carrier address — what the seed reported.
+    pub email: String,
 }
 
 #[uniffi::export]
@@ -605,6 +625,33 @@ impl AxiomWallet {
         }
     }
 
+    /// §5.2.2c — the wall-clock lock deadline (unix seconds), `0` when unlocked.
+    ///
+    /// The SECOND deadline a claimed stake wallet carries; `hibernation_until()`
+    /// above is the first, and the wallet may send once BOTH have passed. Release
+    /// needs no notification and no protocol event — the UI reads both and shows
+    /// when each expires; the holder simply attempts a transaction (the owner,
+    /// 2026-09-05). Enforced at Lambda (which holds a real clock) and, for the
+    /// tick half, at Core against the attested tick — this getter is display
+    /// only and must never be treated as the control.
+    pub fn wall_clock_lock(&self) -> u64 {
+        match self.inner.try_lock() {
+            Ok(g) => g.wall_clock_lock(),
+            Err(_) => 0,
+        }
+    }
+
+    /// ValidatorJoin §6b.13 — the STAKE FLOOR on the wallet's current state
+    /// (unix-second tick value; 0 = none). While live, a debit may not take
+    /// the wallet below 500 AXC — only the surplus moves. Display only; the
+    /// control is Core's (`E_STAKE_FLOOR`).
+    pub fn stake_floor_until(&self) -> u64 {
+        match self.inner.try_lock() {
+            Ok(g) => g.stake_floor_until(),
+            Err(_) => 0,
+        }
+    }
+
     /// YPX-020 HAL — the wallet's hibernation deadline as a unix-second
     /// timestamp, or `0` when the wallet is not hibernating.
     ///
@@ -724,7 +771,7 @@ impl AxiomWallet {
     /// Returns `Some(TierWarningRow)` when the receiver address is a
     /// ZKP-tier (`A+` / `Secure+` / `AAA+`) AND the wallet's prior
     /// receipt's witness set has fewer than `sabr_overlap(prev_k)`
-    /// validators advertising `proof_cap = "zkvm"`. The host UI
+    /// validators with a verified ZKP qualification record (YPX-007 §9.5). The host UI
     /// should present the warning copy per YPX-007 §10.3 and only
     /// invoke `send()` after explicit user consent.
     ///
@@ -753,6 +800,27 @@ impl AxiomWallet {
     pub fn reactive_blacklist(&self) -> Vec<String> {
         self.inner.lock().unwrap().reactive_blacklist()
             .iter().map(hex::encode).collect()
+    }
+
+    /// YPX-008 VSP discovery: ask ONE seed validator who it knows. Writes a
+    /// `validator_status` request to this wallet's outbox — the application's
+    /// transport ships it like any other envelope (CarrierBoundary: the SDK
+    /// opens no socket) — and waits up to 15 s for the reply in
+    /// `<wallet>/maildir/inbox`. BLOCKS for up to that long and holds the
+    /// wallet lock while it does: call from a background queue.
+    ///
+    /// Was Python-only until 2026-09-13 (CLAUDE.md "Not yet in place"). Rows
+    /// are what the seed reported; nothing is written to the seed list —
+    /// steady-state discovery is the hint relay (YP §27), this is the
+    /// cold-start primitive for an operator who has one address and nothing
+    /// else.
+    pub fn discover_validators(&self, seed_email: String) -> FfiResult<Vec<DiscoveredValidatorRow>> {
+        let w = self.inner.lock().unwrap();
+        let maildir_inbox = format!("{}/maildir/inbox", w.dir());
+        let infos = axiom_sdk::discovery::discover_from_validator(
+            w.storage_ref(), w.dir(), &seed_email, w.email(), &maildir_inbox,
+        )?;
+        Ok(infos.into_iter().map(|v| DiscoveredValidatorRow { name: v.name, email: v.email }).collect())
     }
 
     /// Number of FACT-chain links currently held by this wallet.
@@ -1046,12 +1114,20 @@ impl AxiomWallet {
         let email = g.email().to_string();
         let maildir_path = format!("{}/maildir", g.dir());
         let cfg = axiom_sdk::send::FundConfig {
+            // §17.11 genesis airdrop — not a validator stake claim (§5.2.3).
+            stake_claim_tier: 0,
             from_email: email,
             maildir_path,
             validators: Vec::new(),
             amount: amount_atoms,
             reference,
             nabla_tcp_addresses: Vec::new(),
+            // FFI fund path: no delivery override (local flow).
+            receiver_address: None,
+            // ⚠ The Mac/mobile wallets are GENERAL-USER surfaces. A subsidy claim
+            // is a validator's path (§5.2.2d) and must not be reachable here, so
+            // there is no certificate to present.
+            claimant_vbc: None,
         };
         let nabla = axiom_sdk::TcpNablaTransport::new();
         let result = axiom_sdk::send::claim_genesis_full(
@@ -1077,12 +1153,20 @@ impl AxiomWallet {
         // (hint files loaded by `sdk_setup(app_dir)`); the FFI no
         // longer threads them per call.
         let cfg = axiom_sdk::send::FundConfig {
+            // §17.11 genesis airdrop — not a validator stake claim (§5.2.3).
+            stake_claim_tier: 0,
             from_email: email,
             maildir_path,
             validators: Vec::new(),
             amount: amount_atoms,
             reference,
             nabla_tcp_addresses: Vec::new(),
+            // FFI fund path: no delivery override (local flow).
+            receiver_address: None,
+            // ⚠ The Mac/mobile wallets are GENERAL-USER surfaces. A subsidy claim
+            // is a validator's path (§5.2.2d) and must not be reachable here, so
+            // there is no certificate to present.
+            claimant_vbc: None,
         };
 
         // Per CLAUDE.md §8: the SDK writes UMP to outbox/new/ and reads
@@ -1200,7 +1284,7 @@ impl AxiomWallet {
         let nabla = axiom_sdk::TcpNablaTransport::new();
         let send_result = axiom_sdk::send::send(&mut g, &to, amount_atoms, &nabla, &cfg);
         // Always clear the live progress indicator — success OR error.
-        // SendMachine sets `started_at` at round entry; if the round
+        // `begin_send_progress` (in `send_imperative`) sets `started_at` at round entry; if the round
         // returned early the UI would otherwise see a stale "round
         // active" signal.
         g.end_send_progress();
@@ -1614,12 +1698,64 @@ impl AxiomWallet {
             axiom_sdk_core::types::FactState::Confirmed => "confirmed".to_string(),
             axiom_sdk_core::types::FactState::Scarred => "scarred".to_string(),
         };
+        let (origin_settlement, settles_in_secs) = origin_settlement_parts(result.origin_settlement);
+        let (provenance, held_cheques) = axiom_sdk_core::types::provenance_parts(result.provenance.as_ref());
         Ok(RedeemResultRow {
             txid: result.txid,
             new_balance: result.new_balance,
             registration: result.registration,
             fact_state,
+            origin_settlement,
+            settles_in_secs,
+            provenance: provenance.to_string(),
+            held_cheques,
         })
+    }
+
+    /// ForkSettlement §4 (plan A3) — READ-ONLY pre-redeem query: has this
+    /// pending cheque's ORIGIN settled at Nabla (best of 3 nodes, R21)? Lets
+    /// the app choose to redeem now (a transient scar that clears by itself)
+    /// or wait `settles_in_secs`. Registers nothing, writes nothing, never
+    /// waits (RULE 5B). Blocking TCP to Nabla.
+    pub fn cheque_origin_settlement(&self, cheque_id: String) -> FfiResult<OriginSettlementRow> {
+        let g = self.inner.lock().unwrap();
+        let nabla = axiom_sdk::TcpNablaTransport::new();
+        let o = axiom_sdk::redeem::cheque_origin_settlement(&g, &nabla, &cheque_id)?;
+        let (state, settles_in_secs) = origin_settlement_parts(o);
+        Ok(OriginSettlementRow { state, settles_in_secs })
+    }
+
+    /// The cheque id of an OUTSTANDING interrupted redeem, or `None`.
+    ///
+    /// While this is `Some`, `send()` and every other `redeem()` are refused
+    /// (`PendingRoundOutstanding`) — that guard is what stops a stale-state
+    /// divergence. The app shows WHICH cheque is blocking and offers the
+    /// RETRY first: `redeem(that_id)` reuses the round's own attestation and
+    /// claim proof and adopts the committed result.
+    pub fn pending_redeem_cheque_id(&self) -> Option<String> {
+        match self.inner.try_lock() {
+            Ok(g) => axiom_sdk::redeem::pending_redeem_cheque_id(&g),
+            // Busy wallet: a redeem/send is in flight, so nothing is blocked
+            // right now. The caller re-reads on the next refresh tick.
+            Err(_) => None,
+        }
+    }
+
+    /// Abandon an outstanding interrupted redeem (§14 — client-initiated;
+    /// the SDK never does this on its own).
+    ///
+    /// SAFE for value: the cheque is untouched and stays redeemable. What is
+    /// discarded is the bookkeeping that lets a retry ADOPT a round that may
+    /// already have committed — so offer it ONLY after the retry has genuinely
+    /// failed, never as the first affordance. Idempotent.
+    ///
+    /// Takes the BLOCKING lock (like `discard_cheque`): a `try_lock` that
+    /// silently no-ops on contention would be a ghost — the user presses
+    /// Discard, the marker survives, and the wallet stays refused with no
+    /// error to show for it.
+    pub fn discard_pending_redeem(&self) {
+        let g = self.inner.lock().unwrap();
+        axiom_sdk::redeem::discard_pending_redeem(&g);
     }
 
     /// Run wallet recovery — analyzes state, runs the appropriate fix.
@@ -1709,6 +1845,201 @@ impl AxiomWallet {
         Ok(burned as u32)
     }
 
+    // ── RESTORED 2026-09-11 ────────────────────────────────────────────────
+    // These three wrappers (and the two Records below) were added by
+    // `d400d256` (the Mac re-registration queue UI) and then DELETED twelve
+    // minutes later by `8d9188c3` (FOB Phase C) — an accidental post-merge
+    // clobber, not a design change: the SDK functions they wrap
+    // (`axiom_sdk::registration::{complete_registration,
+    // complete_pending_registrations}`, `Wallet::pending_registrations`) never
+    // went away. The Mac app's Settings → Recovery queue has called them since
+    // 2026-08-10, so AxiomWallet has NOT COMPILED for a month; the gap was
+    // invisible because no Mac build ran in that window. Restored verbatim,
+    // plus `permanent_conflicts` (KI#124) which the summary gained meanwhile.
+
+    /// The wallet's local supplemental-registration queue (YP-SDK §8.4.0),
+    /// oldest first — the same order the auto-sweep uses.
+    ///
+    /// Read-only: touches no network and mutates nothing. The amount on
+    /// each row is joined from local history by txid, because
+    /// `PendingRegistration` itself carries no amount (it carries the
+    /// state transition and its k=3 witness sigs).
+    pub fn pending_registrations(&self) -> Vec<PendingRegistrationRow> {
+        let g = match self.inner.try_lock() {
+            Ok(g) => g,
+            // Busy wallet: report an empty queue rather than blocking the
+            // UI thread. The caller re-reads on the next refresh tick.
+            Err(_) => return Vec::new(),
+        };
+
+        // txid -> gross amount, from the wallet's own history.
+        let amounts: std::collections::HashMap<String, u64> = g
+            .history(axiom_sdk_core::types::HistoryFilter { tx_type: None, limit: None })
+            .map(|rows| rows.into_iter().map(|r| (r.txid, r.amount)).collect())
+            .unwrap_or_default();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut entries: Vec<_> = g.pending_registrations().to_vec();
+        // Sweep order is created_at ascending — mirror it here so `is_head`
+        // means the same thing the SDK means by it.
+        entries.sort_by_key(|e| e.created_at);
+
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let txid = hex::encode(&e.txid);
+                let found = amounts.get(&txid).copied();
+                let backoff =
+                    axiom_sdk_core::wallet::PendingRegistration::backoff_seconds(e.attempts);
+                PendingRegistrationRow {
+                    amount: found.unwrap_or(0),
+                    amount_known: found.is_some(),
+                    txid,
+                    created_at: e.created_at,
+                    attempts: e.attempts,
+                    last_attempt_at: e.last_attempt_at,
+                    next_retry_at: e.last_attempt_at.saturating_add(backoff),
+                    is_ready_for_retry: e.is_ready_for_retry(now),
+                    is_head: i == 0,
+                    is_genesis_claim: e.is_genesis_claim,
+                }
+            })
+            .collect()
+    }
+
+    /// Retry ONE queued registration by txid (YP-SDK §8.4.0).
+    ///
+    /// Returns `"confirmed"` (registered, entry dropped), `"pending"`
+    /// (transient failure, attempts bumped) or `"skipped"` (no Nabla
+    /// addresses).
+    ///
+    /// **Ordering caveat the UI must honour:** a non-head entry cannot
+    /// register while an older one is queued, because Nabla only accepts a
+    /// register whose `old_state` equals the head it holds. Calling this on
+    /// a non-head entry is not harmful — it just returns `"pending"` and
+    /// burns an attempt. Check `is_head` first and tell the user.
+    pub fn complete_registration(
+        &self,
+        txid_hex: String,
+        nabla_tcp_addresses: Vec<String>,
+    ) -> FfiResult<String> {
+        let mut g = self.inner.lock().unwrap();
+        let nabla = axiom_sdk::TcpNablaTransport::new();
+        let status = axiom_sdk::registration::complete_registration(
+            &mut g,
+            &nabla,
+            &nabla_tcp_addresses,
+            &txid_hex,
+        )?;
+        // A successful retry clears a scar; refresh the cached count so the
+        // next UI read is not stale.
+        self.cache_fact_scar_count.store(
+            g.count_fact_scars(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(format!("{status:?}").to_lowercase())
+    }
+
+    /// Retry the WHOLE queue in order (YP-SDK §8.4.0) — the same sweep
+    /// that runs automatically at the start of every send / redeem / heal.
+    /// Exposed so the UI can offer an explicit "Retry all now" instead of
+    /// requiring the user to invent an outbound transaction.
+    ///
+    /// Stops at the first entry that stays pending: later entries are
+    /// blocked by ordering, so continuing past it would only burn attempts.
+    pub fn complete_pending_registrations(
+        &self,
+        nabla_tcp_addresses: Vec<String>,
+    ) -> FfiResult<RegistrationSweepRow> {
+        let mut g = self.inner.lock().unwrap();
+        let nabla = axiom_sdk::TcpNablaTransport::new();
+        let s = axiom_sdk::registration::complete_pending_registrations(
+            &mut g,
+            &nabla,
+            &nabla_tcp_addresses,
+        );
+        self.cache_fact_scar_count.store(
+            g.count_fact_scars(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(RegistrationSweepRow {
+            attempted: s.attempted,
+            succeeded: s.succeeded,
+            still_pending: s.still_pending,
+            permanent_conflicts: s.permanent_conflicts.clone(),
+            skipped_throttled: s.skipped_throttled,
+            skipped_no_nabla: s.skipped_no_nabla,
+        })
+    }
+
+    /// YPX-010 §12.9 — read-only sweep of this wallet's pending Ark
+    /// settlements, one row per un-settled offline leg.
+    ///
+    /// **Surfaces information; decides nothing.** Each row's `status` is
+    /// the ordinary registration lifecycle — `"cleared"` (registered; the
+    /// happy path), `"pending"` (in flight), `"bundle_received"` (the
+    /// validator cheque is present but not yet registered), or
+    /// `"rejected"` (the source send never registered — the fork-loser /
+    /// void case). A `"rejected"` row is the ONLY one for which
+    /// `ark_discard` is appropriate, and even then it is the user's call:
+    /// the alternative is to wait, since a source that is merely lagging
+    /// may still register.
+    ///
+    /// Read-only against the registry (`/query-txid` probes) and against
+    /// the wallet; registers nothing, mutates nothing.
+    pub fn ark_pending_status(
+        &self,
+        nabla_tcp_addresses: Vec<String>,
+    ) -> FfiResult<Vec<ArkPendingRow>> {
+        let g = self.inner.lock().unwrap();
+        let nabla = axiom_sdk::TcpNablaTransport::new();
+        let rows = axiom_sdk::ark_trade::ark_pending_status(
+            &g,
+            &nabla,
+            &nabla_tcp_addresses,
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ArkPendingRow {
+                id: r.id,
+                kind: r.kind,
+                status: r.status,
+            })
+            .collect())
+    }
+
+    /// YPX-010 §12.4 — write off an **un-settled** Ark credit, reverting
+    /// the wallet to its pre-receive snapshot. Returns the amount, in
+    /// atoms, that was removed from the local view.
+    ///
+    /// **This is the "give up" action, and it is the user's decision, not
+    /// the SDK's.** It is the resolution for a credit whose settlement was
+    /// refused because the source send never became validator-backed —
+    /// the losing branch of an offline double-spend. Such a credit was
+    /// applied locally and optimistically at accept time and was NEVER
+    /// witnessed, so there is nothing to burn and no validator round to
+    /// run: the fix is local, cheap, and always available.
+    ///
+    /// Do NOT call this on a `"pending"` or `"bundle_received"` row. Those
+    /// may still clear, and discarding one throws away money that was
+    /// merely slow. Call `ark_pending_status` first and act only on
+    /// `"rejected"`.
+    ///
+    /// Value-removing, and therefore requires explicit user confirmation
+    /// in the same way `burn_scars` does — but note the difference: a burn
+    /// destroys *settled* value, whereas this drops a credit that never
+    /// existed on the ledger. The user is not losing money here; they are
+    /// correcting a local view that briefly showed money they never had.
+    pub fn ark_discard(&self, id: String) -> FfiResult<u64> {
+        let mut g = self.inner.lock().unwrap();
+        Ok(axiom_sdk::ark_trade::ark_discard(&mut g, &id)?)
+    }
+
     /// YPX-020 HAL — re-anchor a dead-overlap wallet
     /// (`docs/AXIOM_YPX-020_HAL.md`).
     ///
@@ -1735,6 +2066,28 @@ impl AxiomWallet {
     /// Mirrors `heal()`'s config assembly: validators / Nabla addresses
     /// are filled from the SDK runtime, and SMTP delivery of the outbox
     /// is handled by the external carrier (CLAUDE.md §8).
+    /// KI#216 INITIAL-ANCHOR (`docs/AXIOM_DESIGN_FirstAnchor.md`): create this
+    /// wallet's OWN first, key-anchored state before it ever receives. Only for a
+    /// wallet with NO history (else `WalletAlreadyAnchored`). User-initiated —
+    /// an app offers it as "Secure this address" BEFORE the address is shared,
+    /// never silently at creation. Returns true when k-witnessed + registered.
+    pub fn initial_anchor(&self) -> FfiResult<bool> {
+        let mut g = self.inner.lock().unwrap();
+        let from_email = g.email().to_string();
+        let dir = g.dir().to_string();
+        let maildir_path = format!("{}/maildir", dir);
+        let cfg = axiom_sdk::heal::HealConfig {
+            from_email,
+            maildir_path,
+            validators: Vec::new(),
+            nabla_tcp_addresses: Vec::new(),
+            nabla_http_addresses: Vec::new(),
+        };
+        // SMTP delivery handled by external carrier (CLAUDE.md §8).
+        let nabla = axiom_sdk::TcpNablaTransport::new();
+        Ok(axiom_sdk::heal::initial_anchor(&mut g, &nabla, &cfg)?)
+    }
+
     pub fn hal_reanchor(&self) -> FfiResult<bool> {
         let mut g = self.inner.lock().unwrap();
         let from_email = g.email().to_string();
@@ -1795,10 +2148,10 @@ impl AxiomWallet {
         let nabla = axiom_sdk::TcpNablaTransport::new();
         let q = axiom_sdk::nabla::query_txid(&nabla, &[], &txid_hex)?;
         Some(TxidStatusRow {
-            status: q.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            claim_status: q.get("claim_status").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            nabla_tick: q.get("nabla_tick").and_then(|v| v.as_u64()).unwrap_or(0),
-            completion_tick: q.get("completion_tick").and_then(|v| v.as_u64()).unwrap_or(0),
+            status: q.status,
+            claim_status: q.claim_status,
+            nabla_tick: q.nabla_tick,
+            completion_tick: q.completion_tick.unwrap_or(0),
         })
     }
 
@@ -2542,6 +2895,92 @@ pub struct ClaimGenesisResultRow {
     pub registration: String,
 }
 
+/// One row of `AxiomWallet.ark_pending_status()` — an un-settled offline
+/// Ark leg and where it stands in the ordinary registration lifecycle.
+#[derive(Clone, uniffi::Record)]
+pub struct ArkPendingRow {
+    /// Opaque identifier to pass to `ark_discard`. A `txid_hex` for a
+    /// send record; the cheque id (or the trade `txid_hex` if the bundle
+    /// has not landed yet) for a redeem record.
+    pub id: String,
+    /// `"send"` (sender-side settle queue) or `"redeem"` (receiver-side).
+    pub kind: String,
+    /// `"cleared"` | `"pending"` | `"bundle_received"` | `"rejected"`.
+    /// Only `"rejected"` is a candidate for `ark_discard`.
+    pub status: String,
+}
+
+/// One entry of the wallet's local supplemental-registration queue
+/// (YP-SDK §8.4.0). Returned by `AxiomWallet.pending_registrations()`.
+///
+/// **An entry here is normal, not broken.** Every tx is scarred until
+/// registration; registration CLEARS the scar, it does not confer
+/// validity (k=3 witness did that at send time).
+///
+/// **The queue is strictly ordered.** Nabla holds exactly one head per
+/// wallet, so entry N+1 cannot land before entry N — which is why
+/// `is_head` exists: retrying a non-head entry cannot succeed until the
+/// head resolves. The UI must say so rather than letting the user fire a
+/// retry that is guaranteed to fail.
+#[derive(Clone, uniffi::Record)]
+pub struct PendingRegistrationRow {
+    /// Hex-encoded 32-byte txid. This is the handle for
+    /// `complete_registration` and the burn target for `burn_scars`.
+    pub txid: String,
+    /// Gross amount in atoms, joined from the wallet's own history by
+    /// txid. `0` when no history row matches (the entry is still
+    /// listed — a missing amount must never hide a queued registration).
+    pub amount: u64,
+    /// True when the amount above was actually found in history, so the
+    /// UI can render "unknown" instead of a misleading 0.00 AXC.
+    pub amount_known: bool,
+    /// Unix seconds the entry was created. Sweep order is this, ascending.
+    pub created_at: u64,
+    /// Retry attempts so far, including the initial failure that created
+    /// the entry.
+    pub attempts: u32,
+    /// Unix seconds of the most recent attempt.
+    pub last_attempt_at: u64,
+    /// Unix seconds when this entry next becomes eligible, i.e.
+    /// `last_attempt_at + backoff_seconds(attempts)`. Backoff schedule is
+    /// 1s, 5s, 30s, 5m, 30m, then 1h.
+    pub next_retry_at: u64,
+    /// True when `next_retry_at` has already passed.
+    pub is_ready_for_retry: bool,
+    /// True for the oldest entry — the ONLY one that can currently
+    /// register. Everything else is head-of-line blocked behind it.
+    pub is_head: bool,
+    /// True if this was a genesis claim (retried via the genesis
+    /// register path rather than the normal one).
+    pub is_genesis_claim: bool,
+}
+
+/// Result of `AxiomWallet.complete_pending_registrations()` — the ordered
+/// sweep across the whole queue. Mirrors `RegistrationSweepSummary`.
+#[derive(Clone, uniffi::Record)]
+pub struct RegistrationSweepRow {
+    /// Entries actually attempted (throttled ones are not counted here).
+    pub attempted: u32,
+    /// Entries that registered and were dropped from the queue.
+    pub succeeded: u32,
+    /// Entries that failed transiently and stay queued with bumped
+    /// attempts. The sweep STOPS at the first of these — everything
+    /// behind it is blocked by ordering, not by its own failure.
+    pub still_pending: u32,
+    /// KI#124 — txid hexes the mesh refused as a CONFLICTING state
+    /// transition: that state was consumed by a different tx, so the entry
+    /// can never register. The sweep DROPS these (head-of-line unblock), so
+    /// they leave the queue without landing in `succeeded`. The UI must say
+    /// so; otherwise an entry vanishes and "nothing left waiting" reads as
+    /// success. Added on the 2026-09-11 restore (the summary gained the
+    /// field while the wrappers were missing).
+    pub permanent_conflicts: Vec<String>,
+    /// Entries whose backoff window had not elapsed.
+    pub skipped_throttled: u32,
+    /// Entries abandoned because no Nabla addresses were configured.
+    pub skipped_no_nabla: u32,
+}
+
 /// Snapshot of the wallet's live send-progress counters. Returned by
 /// `AxiomWallet.send_progress()`; absent when no broadcast is in
 /// flight. Drives the SignModal's per-witness chip-strip animation
@@ -2828,6 +3267,40 @@ pub struct RedeemResultRow {
     /// `"confirmed"` (FACT link clean) or `"scarred"` (link will need
     /// heal/burn). Driven by §4.6 verify pass + Nabla register outcome.
     pub fact_state: String,
+    /// ForkSettlement §4 (R3, KI#221) — `"settled"` | `"settling"` |
+    /// `"unvouched"` | `"held"` (§9p) | `"not_queried"`: the settle state of the cheque's
+    /// origin in the attestation this redeem carried. Informational only —
+    /// whether to wait before redeeming is the APP's policy (RULE 5B).
+    pub origin_settlement: String,
+    /// Seconds (on the vouching Nabla node's clock) until the origin settles;
+    /// `Some` only when `origin_settlement == "settling"`. Until then the
+    /// redeem link carries a transient inherited scar that clears by itself;
+    /// a send meanwhile returns `ScarSettling` (`RetryAfter:<secs>`).
+    pub settles_in_secs: Option<u64>,
+    /// Fork Settlement W7e — the register ack's provenance: `"ok"` |
+    /// `"settling"` (retry later) | `"held"` | `"not_reported"`. `"held"` =
+    /// this payment traces back to a double-spend; `diagnose()` offers the
+    /// burn of each held cheque. The SDK never burns (RULE 5B).
+    pub provenance: String,
+    /// The held cheque txids (hex) when `provenance == "held"`; empty there =
+    /// held with no cheque listed (a fork — unburnable — or a > 32-root burn
+    /// ledger that burning every scarred link pays down, KI#241 F-9).
+    pub held_cheques: Vec<String>,
+}
+
+/// ForkSettlement §4 — a cheque origin's settle state (see
+/// `RedeemResultRow::origin_settlement`), for the read-only pre-redeem query
+/// `AxiomWallet::cheque_origin_settlement`.
+#[derive(Clone, uniffi::Record)]
+pub struct OriginSettlementRow {
+    pub state: String,
+    pub settles_in_secs: Option<u64>,
+}
+
+/// `OriginSettlement` → (`state`, `settles_in_secs`) — the ONE FFI mapping.
+fn origin_settlement_parts(o: axiom_sdk_core::types::OriginSettlement) -> (String, Option<u64>) {
+    let (state, secs) = axiom_sdk_core::types::origin_settlement_parts(o);
+    (state.into(), secs)
 }
 
 /// Per-wallet result of `wallet.rescan_inbox_cur()`. Mirrors
@@ -3285,7 +3758,7 @@ pub struct TierWarningRow {
     /// `"zkvm"` — the proof type the receiver tier requires.
     pub required_proof: String,
     /// How many validators in the wallet's prior receipt witness set
-    /// advertise `proof_cap = "zkvm"`.
+    /// have a verified ZKP qualification record (YPX-007 §9.5).
     pub zkp_capable_in_prev: u32,
     /// `sabr_overlap(prev_k)` — the protocol's required overlap from
     /// the prior witness set.
@@ -3383,16 +3856,17 @@ fn sdk_validator_hints_live() -> Vec<AppValidatorHintLive> {
     }
     axiom_sdk::runtime::validator_hints_snapshot()
         .into_iter()
-        .map(|h| AppValidatorHintLive {
-            validator_id: h.validator_id,
-            name: h.name,
-            carriers: h.carriers,
-            proof_cap: h.proof_cap,
-            last_seen: h.last_seen,
-            observed_at: h.observed_at,
-            last_witnessed_at: h.last_witnessed_at,
-            encryption_public_key: h.encryption_public_key,
-            supported_encryption: h.supported_encryption,
+        .map(|c| AppValidatorHintLive {
+            // The display record keeps a hex id (Swift keys on it); the cache holds Core's type.
+            validator_id: c.id_hex(),
+            observed_at: c.observed_at,
+            last_witnessed_at: c.last_witnessed_at,
+            name: c.hint.name,
+            carriers: c.hint.carriers,
+            proof_cap: c.hint.proof_cap,
+            last_seen: c.hint.last_seen.unwrap_or(0),
+            encryption_public_key: c.hint.encryption_public_key,
+            supported_encryption: c.hint.supported_encryption,
         })
         .collect()
 }
@@ -3829,27 +4303,132 @@ fn decode_address(address: String) -> Option<DecodedAddress> {
     })
 }
 
-/// Set the SDK's carrier preference for future witness rounds.
-///
-/// `prefs` is an ordered list of scheme names (`"tot"`, `"fatmama"`,
-/// `"email"`), highest-priority first; case-insensitive. Empty list
-/// = default (email-only) behaviour. Wraps
-/// `axiom_sdk::runtime::set_carrier_preference`. The Mac wallet's
-/// Settings -> "Carrier preferences" picker calls this on every
-/// reorder/add/remove so the SDK sees the picker's current ordering
-/// before the next `wallet.send()`.
+// ── Carrier boundary (2026-09-13, AXIOM_DESIGN_CarrierBoundary.md) ────────
+//
+// ⚠ `sdk_set_carrier_preference` / `sdk_get_carrier_preference` LIVED HERE.
+// Removed under KI#154: the wallet has no carrier preference. What the app
+// tells the SDK now is a per-host CAPABILITY — which carriers it runs a
+// transport for — and what it reads back is the SDK's knowledge: every
+// validator's carriers, and which validators have not answered recently.
+
+/// Declare the carriers this application can DELIVER over (a set, per host,
+/// case-insensitive, no default). The Mac wallet calls this with the answer
+/// to its claim-time question — `["email"]` when AxiomKiddo drains the
+/// outbox. Until it is called, every send fails with a clear error.
 #[uniffi::export]
-fn sdk_set_carrier_preference(prefs: Vec<String>) -> FfiResult<()> {
-    axiom_sdk::runtime::set_carrier_preference(prefs)?;
+fn sdk_declare_carriers(carriers: Vec<String>) -> FfiResult<()> {
+    axiom_sdk::runtime::declare_carriers(carriers)?;
     Ok(())
 }
 
-/// Read back the SDK's current carrier preference (lowercase-normalised
-/// scheme list). Empty = default. Useful for the UI to confirm the
-/// SDK received what the picker pushed, or for diagnostics.
+/// The declared set, case-folded. Empty = nothing declared yet.
 #[uniffi::export]
-fn sdk_get_carrier_preference() -> Vec<String> {
-    axiom_sdk::runtime::get_carrier_preference()
+fn sdk_declared_carriers() -> Vec<String> {
+    axiom_sdk::runtime::declared_carriers()
+}
+
+/// One row of the SDK's validator table (seed ∪ hints, §4.1).
+#[derive(Clone, uniffi::Record)]
+pub struct ValidatorTableRow {
+    /// Hex `blake3(sphincs_pk)`.
+    pub validator_id: String,
+    pub name: String,
+    /// `<scheme>:<addr>` URIs in advertised order — what this validator
+    /// can be reached over. The app decides which of these it runs.
+    pub carriers: Vec<String>,
+    /// `"seed"` (axiom-dist, authoritative on identity) or `"hint"`
+    /// (relayed by another validator; identity unverified until a
+    /// Core-verified VBC confirms the key).
+    pub source: String,
+    /// Whether an Ed25519 key is known (envelopes are sealed to it).
+    pub has_pubkey: bool,
+    pub proof_cap: String,
+    /// Basis points. 0 for hint rows (the hint shape carries no fee).
+    pub fee_rate_bps: u32,
+}
+
+/// THE validator table — what the SDK knows about every validator's
+/// carriers. Empty before `sdk_setup()`.
+#[uniffi::export]
+fn sdk_validator_table() -> Vec<ValidatorTableRow> {
+    axiom_sdk::runtime::validator_table()
+        .into_iter()
+        .map(|(v, src)| ValidatorTableRow {
+            validator_id: hex::encode(v.validator_id),
+            name: v.name,
+            carriers: v.carriers,
+            source: match src {
+                axiom_sdk::runtime::ValidatorSource::Seed => "seed".to_string(),
+                axiom_sdk::runtime::ValidatorSource::Hint => "hint".to_string(),
+            },
+            has_pubkey: v.ed25519_pk.is_some(),
+            proof_cap: v.proof_cap.as_str().to_string(),
+            fee_rate_bps: v.fee_rate_bps,
+        })
+        .collect()
+}
+
+/// One entry of a wallet's reachability list (§4.6) — a decaying penalty,
+/// NOT the reactive blacklist.
+#[derive(Clone, uniffi::Record)]
+pub struct ValidatorReachabilityRow {
+    pub validator_id: String,
+    /// Decayed penalty now; above `0.1` the validator is ordered last.
+    pub penalty: f32,
+    pub last_fail_secs: u64,
+    pub deprioritized: bool,
+}
+
+fn parse_vid_hex(validator_id_hex: &str) -> FfiResult<[u8; 32]> {
+    let bytes = hex::decode(validator_id_hex.trim()).map_err(|e| {
+        axiom_sdk::SdkError::fatal(
+            axiom_sdk::ErrorCode::InternalError,
+            format!("validator_id must be 64 hex chars: {e}"),
+        )
+    })?;
+    bytes.try_into().map_err(|_| {
+        axiom_sdk::SdkError::fatal(
+            axiom_sdk::ErrorCode::InternalError,
+            "validator_id must decode to 32 bytes".to_string(),
+        )
+        .into()
+    })
+}
+
+/// Read a wallet's reachability list. `wallet_dir` is the wallet's own
+/// directory (the file is `<wallet_dir>/validators.avoid`).
+#[uniffi::export]
+fn sdk_validator_reachability(wallet_dir: String) -> Vec<ValidatorReachabilityRow> {
+    let now = axiom_sdk::validator_avoid::now_secs();
+    axiom_sdk::validator_avoid::ValidatorAvoid::load(&wallet_dir)
+        .snapshot(now)
+        .into_iter()
+        .map(|(vid, penalty, last)| ValidatorReachabilityRow {
+            validator_id: hex::encode(vid),
+            penalty,
+            last_fail_secs: last,
+            deprioritized: penalty > axiom_sdk::validator_avoid::PENALTY_BLOCK,
+        })
+        .collect()
+}
+
+/// The application observed a TRANSPORT failure for this validator over a
+/// carrier it runs (a bounce, a refused connection) — the failure the SDK
+/// cannot see (§4.5). Adds one strike to the wallet's reachability list.
+#[uniffi::export]
+fn sdk_mark_validator_failed(wallet_dir: String, validator_id_hex: String) -> FfiResult<()> {
+    let vid = parse_vid_hex(&validator_id_hex)?;
+    axiom_sdk::validator_avoid::record_failure(&wallet_dir, &vid, axiom_sdk::validator_avoid::now_secs());
+    Ok(())
+}
+
+/// The application observed a successful delivery / reply — clears the
+/// validator's penalty.
+#[uniffi::export]
+fn sdk_mark_validator_ok(wallet_dir: String, validator_id_hex: String) -> FfiResult<()> {
+    let vid = parse_vid_hex(&validator_id_hex)?;
+    axiom_sdk::validator_avoid::record_success(&wallet_dir, &vid);
+    Ok(())
 }
 
 /// KI#34 — how the receiver picks the Nablas it checks an INCOMING payment
@@ -3890,10 +4469,11 @@ impl From<axiom_sdk::runtime::NablaSelectionMode> for NablaSelectionMode {
 
 /// Set the Nabla-selection mode for the NEXT incoming-payment check.
 ///
-/// PROCESS-GLOBAL (mirrors `sdk_set_carrier_preference`). For a per-wallet UX:
-/// store the mode per wallet in the app, and call this right before driving any
-/// operation on that wallet (redeem / verify) — exactly as the carrier picker
-/// does. In-flight checks keep the mode they already captured.
+/// PROCESS-GLOBAL. For a per-wallet UX: store the mode per wallet in the app,
+/// and call this right before driving any operation on that wallet (redeem /
+/// verify). In-flight checks keep the mode they already captured. (This USED
+/// to say "mirrors `sdk_set_carrier_preference`" — that one is gone, KI#154;
+/// THIS setting is legitimately per wallet, a receiver's caution level.)
 #[uniffi::export]
 fn sdk_set_nabla_selection_mode(mode: NablaSelectionMode) {
     axiom_sdk::runtime::set_nabla_selection_mode(mode.into());
@@ -4168,6 +4748,28 @@ fn unclesam_wire_notify_cheques_canonical_bytes(
 }
 
 #[cfg(test)]
+mod scar_settling_ffi_tests {
+    /// ForkSettlement wave 5 test 13 — `ScarSettling` crosses the FFI with its
+    /// REAL seconds (`RetryAfter:<secs>`), not the canonical `Retry`.
+    /// Mutation: `From` uses `e.code.canonical_recovery()` instead of
+    /// `e.recovery` → red.
+    #[test]
+    fn ffi_scar_settling_carries_retry_after_secs() {
+        let e: super::FfiError = axiom_sdk_core::inherited_sweep::scar_settling_error(42, 1).into();
+        match e {
+            super::FfiError::Other { code, recovery, is_wallet_terminal, .. } => {
+                assert_eq!(code, "ScarSettling");
+                assert_eq!(recovery, "RetryAfter:42");
+                assert!(!is_wallet_terminal);
+            }
+            _ => panic!("ScarSettling must surface as Other{{code:\"ScarSettling\"}}"),
+        }
+        assert_eq!(super::origin_settlement_parts(axiom_sdk_core::types::OriginSettlement::SettlesIn(7)),
+            ("settling".to_string(), Some(7)));
+    }
+}
+
+#[cfg(test)]
 mod decode_address_panic_tests {
     use super::decode_address;
 
@@ -4240,6 +4842,121 @@ mod hibernation_tests {
             DEADLINE,
             "accessor must surface the live wallet hibernation deadline",
         );
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+}
+
+#[cfg(test)]
+mod pending_registration_tests {
+    use super::{wrap_axiom_wallet, AppStorage, CoreWallet, DesktopPlatform};
+    use axiom_sdk_core::wallet::PendingRegistration;
+
+    fn entry(txid: u8, created_at: u64, attempts: u32, last_attempt_at: u64) -> PendingRegistration {
+        PendingRegistration {
+            txid: vec![txid; 32],
+            old_state_id: vec![0xA0; 32],
+            new_state_id: vec![0xB0; 32],
+            witness_sigs_cbor: Vec::new(),
+            receipt_cbor: None,
+            tx_amount: None,
+            is_genesis_claim: false,
+            created_at,
+            attempts,
+            last_attempt_at,
+            preimage: axiom_core_logic::nabla_wire::LegPreimage::Redeem { redeem: axiom_core_logic::types::RedeemPreimage {
+                cheque_txid: [txid; 32], receiver_pk: [0x11; 32], new_balance: 0,
+                new_state_id: [0xB0; 32], consumed_state_id: [0xA0; 32],
+            }, cheque: axiom_core_logic::types::OriginRecord { preimage: axiom_core_logic::types::WitnessPreimage { consumed_state_id: [0; 32], client_pk: [0x22; 32], wallet_seq: 1, receiver_wallet_id: Default::default(), amount: 0, nonce: 0 }, epoch: 0, kind: axiom_core_logic::types::LegKind::Send } /* KI#241 F-2: fixture origin, never verified here */ }, // W7e-a fixture
+            declared: axiom_sdk_core::wallet::DeclaredAnchor { balance: 0, hibernation_until: 0, wall_clock_lock: 0, emission_claimed_epoch: 0, stake_floor_until: 0, wallet_format: axiom_core_logic::types::WalletFormat::CURRENT },
+        }
+    }
+
+    /// YP-SDK §8.4.0. The queue is STRICTLY ORDERED — Nabla holds one head
+    /// per wallet, so only the oldest entry can currently register. The UI
+    /// disables per-row retry on everything else, and it decides that from
+    /// `is_head`. If this mapping is wrong in either direction the UI either
+    /// blocks a retry that would have worked, or offers one that is
+    /// guaranteed to fail and silently burns an attempt.
+    ///
+    /// Insertion order is deliberately NOT chronological here: the getter
+    /// must sort by `created_at`, not trust the stored order.
+    #[test]
+    fn pending_rows_are_chronological_and_only_the_oldest_is_head() {
+        let parent = std::env::temp_dir()
+            .join(format!("axiom_pendreg_test_{}", std::process::id()));
+        let parent_str = parent.to_str().unwrap().to_string();
+        let _ = std::fs::create_dir_all(&parent);
+
+        let mut inner = CoreWallet::create(
+            "pendregtest",
+            "pendregtest@axiom.internal",
+            "pw-correct-horse",
+            &parent_str,
+            AppStorage::plain(),
+            DesktopPlatform::new(),
+        )
+        .expect("wallet create");
+
+        // Newest first on the way in — the getter must reorder.
+        inner.add_pending_registration(entry(0x33, 3_000, 1, 3_000));
+        inner.add_pending_registration(entry(0x11, 1_000, 4, 1_000));
+        inner.add_pending_registration(entry(0x22, 2_000, 2, 2_000));
+
+        let w = wrap_axiom_wallet(inner);
+        let rows = w.pending_registrations();
+
+        assert_eq!(rows.len(), 3, "every queued entry must be listed");
+        assert_eq!(
+            rows.iter().map(|r| r.created_at).collect::<Vec<_>>(),
+            vec![1_000, 2_000, 3_000],
+            "rows must be sorted oldest-first, matching the sweep order",
+        );
+        assert!(rows[0].is_head, "the oldest entry is the head");
+        assert!(!rows[1].is_head && !rows[2].is_head,
+                "only ONE entry may be head — everything else is blocked behind it");
+
+        // Backoff schedule is 1s, 5s, 30s, 300s, 1800s, then 3600s.
+        // attempts=4 -> 300s after last_attempt_at.
+        assert_eq!(rows[0].attempts, 4);
+        assert_eq!(rows[0].next_retry_at, 1_000 + 300,
+                   "next_retry_at must be last_attempt_at + backoff(attempts)");
+        // attempts=2 -> 5s.
+        assert_eq!(rows[1].next_retry_at, 2_000 + 5);
+
+        // These stamps are in 1970, so every entry is long past due.
+        assert!(rows.iter().all(|r| r.is_ready_for_retry),
+                "entries whose backoff window has elapsed must read as ready");
+
+        // No history rows exist for these synthetic txids, so the amount is
+        // unknown — and that must be VISIBLE, not rendered as 0.00 AXC.
+        assert!(rows.iter().all(|r| !r.amount_known && r.amount == 0),
+                "a missing amount must be flagged, never shown as a real zero");
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// An empty queue must produce an empty list — the UI's "nothing
+    /// awaiting registration" state depends on it.
+    #[test]
+    fn fresh_wallet_has_an_empty_queue() {
+        let parent = std::env::temp_dir()
+            .join(format!("axiom_pendreg_empty_{}", std::process::id()));
+        let parent_str = parent.to_str().unwrap().to_string();
+        let _ = std::fs::create_dir_all(&parent);
+
+        let inner = CoreWallet::create(
+            "pendregempty",
+            "pendregempty@axiom.internal",
+            "pw-correct-horse",
+            &parent_str,
+            AppStorage::plain(),
+            DesktopPlatform::new(),
+        )
+        .expect("wallet create");
+
+        let w = wrap_axiom_wallet(inner);
+        assert!(w.pending_registrations().is_empty());
 
         let _ = std::fs::remove_dir_all(&parent);
     }

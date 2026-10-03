@@ -36,6 +36,87 @@ pub(crate) struct RawValidatorCheque {
     pub created_at: u64,
     /// The full raw cheque payload for later use in redeem.
     pub raw_payload: Vec<u8>,
+    /// KI#241 F-2 — the cheque's origin send leg (ANTIE `ChequePayload.
+    /// send_origin`), VERIFIED against the cheque by
+    /// [`send_origin_matches_cheque`] before this struct exists. It also rides
+    /// inside `raw_payload`, which is what the redeem path reads.
+    #[allow(dead_code)]
+    pub send_origin: axiom_core_logic::types::OriginRecord,
+}
+
+/// KI#241 F-2 — cheque files refused because their `send_origin` is missing or
+/// does not match the cheque (RULE 3 §2: "0 refused" must be distinguishable
+/// from "never ran").
+static SEND_ORIGIN_REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Cumulative count of cheque payloads refused for their `send_origin`.
+pub fn send_origin_refused_total() -> u64 {
+    SEND_ORIGIN_REFUSED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// KI#241 F-2 (Fable review 2026-10-01) — THE receive-side check of the
+/// cheque origin ANTIE delivers beside a cheque. Five equalities, each against
+/// a cheque value the k validators Dilithium-signed (and CL5 re-verifies):
+/// `kind == Send` and `preimage.txid(epoch) == txid` (Core's ONE predicate
+/// `nabla_wire::cheque_origin_matches`), `epoch == cheque.epoch`,
+/// `preimage.amount == cheque.amount`, `preimage.receiver_wallet_id ==
+/// cheque.receiver_wallet_id`.
+///
+/// RULE 5: CONVENIENCE, not the defence — it stops an honest wallet from
+/// carrying an origin every Nabla door would refuse (`registration::
+/// verify_redeem_leg_preimage` re-checks the txid binding regardless). The
+/// origin is what the redeem leg carries (`LegPreimage::Redeem { cheque }`)
+/// so Nabla's provenance burn exit learns the cheque's GROSS amount.
+pub fn send_origin_matches_cheque(
+    origin: &axiom_core_logic::types::OriginRecord,
+    txid: &[u8; 32],
+    epoch: u64,
+    amount: u64,
+    receiver_wallet_id: &str,
+) -> bool {
+    origin.epoch == epoch
+        && origin.preimage.amount == amount
+        && origin.preimage.receiver_wallet_id == receiver_wallet_id
+        && axiom_core_logic::nabla_wire::cheque_origin_matches(origin, txid)
+}
+
+/// The verified `send_origin` of a stored cheque bundle's payload envelopes
+/// (`{ cheque, cheque_fact_chain?, send_origin }` — every one was checked by
+/// [`send_origin_matches_cheque`] on ingest; they name one txid, so the first
+/// is the origin). `None` when no envelope carries one.
+pub fn send_origin_from_envelopes(envelopes: &[ciborium::Value]) -> Option<axiom_core_logic::types::OriginRecord> {
+    envelopes.iter().find_map(|e| {
+        e.as_map()?
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("send_origin"))
+            .and_then(|(_, v)| cbor_value_to_typed::<axiom_core_logic::types::OriginRecord>(v))
+    })
+}
+
+/// The verified `send_origin` of a STORED cheque-bundle file
+/// (`cheques/<id>.cbor`, the shape `assemble_redeem_bundle` reads) — for the
+/// WASM `RedeemMachine` (`RedeemConfig::cheque_origin`).
+pub fn send_origin_of_bundle(bundle_bytes: &[u8]) -> Option<axiom_core_logic::types::OriginRecord> {
+    let v: ciborium::Value = ciborium::from_reader(bundle_bytes).ok()?;
+    let envelopes = v
+        .as_map()?
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("cheques"))?
+        .1
+        .as_array()?;
+    send_origin_from_envelopes(envelopes)
+}
+
+fn refuse_send_origin(txid_hex: &str, why: &str) {
+    SEND_ORIGIN_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "std")]
+    std::eprintln!(
+        "[CHEQUE-ORIGIN-REFUSED] cheque {}: {} — not ingested (KI#241 F-2; a redeem of it could \
+         never register at Nabla)",
+        &txid_hex[..txid_hex.len().min(8)], why,
+    );
+    #[cfg(not(feature = "std"))]
+    let _ = (txid_hex, why);
 }
 
 /// Parse a single inbox file. Returns a RawValidatorCheque if it contains
@@ -161,6 +242,26 @@ fn extract_cheque_from_value(
     let reference = extract_text(cheque_value, "reference").unwrap_or_default();
     let created_at = extract_integer(cheque_value, "created_at").unwrap_or(0);
 
+    // KI#241 F-2 — mandatory `send_origin`, verified against the signed cheque.
+    let Some(send_origin) = map
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("send_origin"))
+        .and_then(|(_, v)| cbor_value_to_typed::<axiom_core_logic::types::OriginRecord>(v))
+    else {
+        refuse_send_origin(&txid, "no (decodable) send_origin");
+        return None;
+    };
+    let txid_arr: Option<[u8; 32]> = hex::decode(&txid).ok().and_then(|b| b.as_slice().try_into().ok());
+    let epoch = extract_integer(cheque_value, "epoch");
+    let matches = match (txid_arr, epoch) {
+        (Some(t), Some(e)) => send_origin_matches_cheque(&send_origin, &t, e, amount, &receiver_wallet_id),
+        _ => false,
+    };
+    if !matches {
+        refuse_send_origin(&txid, "send_origin does not match the cheque (txid / epoch / amount / receiver)");
+        return None;
+    }
+
     Some(RawValidatorCheque {
         txid,
         validator_id,
@@ -170,6 +271,7 @@ fn extract_cheque_from_value(
         reference,
         created_at,
         raw_payload: raw_bytes.to_vec(),
+        send_origin,
     })
 }
 
@@ -750,6 +852,18 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
                 Err(_) => return Ok(None),
             };
 
+        // YP §26.17.6.5 B4 — a cheque carries its signer's certificate and the
+        // issuing validator's set for the sender's chain: keep them (verified),
+        // they are what this wallet presents when it spends what it redeems.
+        if let Some(cheque) = new_payload.as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("cheque")))
+            .and_then(|(_, cv)| cbor_value_to_typed::<axiom_core_logic::types::ValidatorCheque>(cv))
+        {
+            for bundle in cheque.vbc_bundle.iter().chain(cheque.fact_certificates.iter()) {
+                let _ = self.store_certificate(bundle);
+            }
+        }
+
         let required_k = axiom_core_logic::wallet_id::extract_security_level(
             &raw.receiver_wallet_id,
         )
@@ -968,6 +1082,42 @@ fn extract_validator_id_hex(payload: &ciborium::Value) -> Option<String> {
     extract_bytes_hex(cheque, "validator_id")
 }
 
+/// Test fixture (KI#241 F-2): a cheque ORIGIN for `(receiver, amount, epoch)`
+/// keyed by `tag`, and the cheque txid it reproduces — so fixture cheques carry
+/// a `send_origin` that passes [`send_origin_matches_cheque`].
+#[cfg(test)]
+pub(crate) fn test_send_origin(
+    tag: &[u8],
+    receiver_wallet_id: &str,
+    amount: u64,
+    epoch: u64,
+) -> (axiom_core_logic::types::OriginRecord, [u8; 32]) {
+    let mut consumed = [0u8; 32];
+    consumed[..tag.len().min(32)].copy_from_slice(&tag[..tag.len().min(32)]);
+    let origin = axiom_core_logic::types::OriginRecord {
+        preimage: axiom_core_logic::types::WitnessPreimage {
+            consumed_state_id: consumed,
+            client_pk: [0x5E; 32],
+            wallet_seq: 1,
+            receiver_wallet_id: receiver_wallet_id.into(),
+            amount,
+            nonce: 1,
+        },
+        epoch,
+        kind: axiom_core_logic::types::LegKind::Send,
+    };
+    let txid = origin.preimage.txid(epoch);
+    (origin, txid)
+}
+
+/// The CBOR value of a fixture origin (the shape ANTIE serialises).
+#[cfg(test)]
+pub(crate) fn test_origin_value(o: &axiom_core_logic::types::OriginRecord) -> ciborium::Value {
+    let mut b = Vec::new();
+    ciborium::into_writer(o, &mut b).unwrap();
+    ciborium::from_reader(b.as_slice()).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1060,20 +1210,81 @@ mod tests {
     }
 
     /// A minimal but structurally-valid cheque payload — what
-    /// `extract_cheque_from_value` accepts.
+    /// `extract_cheque_from_value` accepts (KI#241 F-2: with its matching
+    /// `send_origin` and the cheque `epoch`).
     fn fake_cheque_cbor() -> Vec<u8> {
+        let (origin, txid) = test_send_origin(&[0xAB; 32], "bob@axiom/bb22", 50, 77);
+        fake_cheque_cbor_with(txid, 77, 50, "bob@axiom/bb22", Some(test_origin_value(&origin)))
+    }
+
+    fn fake_cheque_cbor_with(
+        txid: [u8; 32],
+        epoch: u64,
+        amount: u64,
+        receiver: &str,
+        send_origin: Option<ciborium::Value>,
+    ) -> Vec<u8> {
         use ciborium::Value;
         let cheque = Value::Map(vec![
-            (Value::Text("txid".to_string()), Value::Bytes(vec![0xAB; 32])),
+            (Value::Text("txid".to_string()), Value::Bytes(txid.to_vec())),
             (Value::Text("validator_id".to_string()), Value::Bytes(vec![0xCD; 32])),
             (Value::Text("sender_wallet_id".to_string()), Value::Text("alice@axiom/aa11".to_string())),
-            (Value::Text("receiver_wallet_id".to_string()), Value::Text("bob@axiom/bb22".to_string())),
-            (Value::Text("amount".to_string()), Value::Integer(50u64.into())),
+            (Value::Text("receiver_wallet_id".to_string()), Value::Text(receiver.to_string())),
+            (Value::Text("amount".to_string()), Value::Integer(amount.into())),
+            (Value::Text("epoch".to_string()), Value::Integer(epoch.into())),
         ]);
-        let outer = Value::Map(vec![(Value::Text("cheque".to_string()), cheque)]);
+        let mut outer = vec![(Value::Text("cheque".to_string()), cheque)];
+        if let Some(o) = send_origin {
+            outer.push((Value::Text("send_origin".to_string()), o));
+        }
         let mut buf = Vec::new();
-        ciborium::into_writer(&outer, &mut buf).unwrap();
+        ciborium::into_writer(&Value::Map(outer), &mut buf).unwrap();
         buf
+    }
+
+    /// KI#241 F-2 (Fable test 5) — a cheque file is ingested ONLY with a
+    /// `send_origin` that passes all five equalities against the signed
+    /// cheque; each single mismatch (txid via another nonce, epoch, amount,
+    /// receiver, kind) and a MISSING origin is refused and COUNTED. Control:
+    /// the matching origin parses and rides `RawValidatorCheque`.
+    /// MUTATION (run 2026-10-01): drop the `cheque_origin_matches` term from
+    /// `send_origin_matches_cheque` (skip the txid equality) ⇒ the other-nonce
+    /// origin is ingested ⇒ RED.
+    #[test]
+    fn ki241_cheque_without_a_matching_send_origin_is_not_ingested() {
+        use axiom_core_logic::types::LegKind;
+        let recv = "bob@axiom/bb22";
+        let (origin, txid) = test_send_origin(&[0x31; 32], recv, 900, 55);
+        let good = fake_cheque_cbor_with(txid, 55, 900, recv, Some(test_origin_value(&origin)));
+        let parsed = parse_inbox_file(&good).expect("control: the matching origin is ingested");
+        assert_eq!(parsed.send_origin, origin);
+        assert!(is_cheque_cbor(&good));
+
+        let mut other_nonce = origin.clone();
+        other_nonce.preimage.nonce += 1; // same amount / epoch / receiver, another txid
+        let mut other_epoch = origin.clone();
+        other_epoch.epoch += 1;
+        let mut other_amount = origin.clone();
+        other_amount.preimage.amount += 1;
+        let mut other_receiver = origin.clone();
+        other_receiver.preimage.receiver_wallet_id = "mallory@axiom/cc33".into();
+        let mut redeem_kind = origin.clone();
+        redeem_kind.kind = LegKind::Redeem;
+        for (what, o) in [
+            ("another txid (nonce)", Some(test_origin_value(&other_nonce))),
+            ("another epoch", Some(test_origin_value(&other_epoch))),
+            ("another amount", Some(test_origin_value(&other_amount))),
+            ("another receiver", Some(test_origin_value(&other_receiver))),
+            ("a Redeem-kind origin", Some(test_origin_value(&redeem_kind))),
+            ("no send_origin at all", None),
+            ("an undecodable send_origin", Some(ciborium::Value::Text("x".into()))),
+        ] {
+            let bytes = fake_cheque_cbor_with(txid, 55, 900, recv, o);
+            let before = send_origin_refused_total();
+            assert!(parse_inbox_file(&bytes).is_none(), "{what}: must not be ingested");
+            assert!(send_origin_refused_total() > before, "{what}: refusal COUNTED");
+            assert!(!is_cheque_cbor(&bytes), "{what}: not importable either");
+        }
     }
 
     #[test]

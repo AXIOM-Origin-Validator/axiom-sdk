@@ -20,7 +20,7 @@ use wasm_bindgen::JsValue;
 use axiom_dmap_vm::config::AvmConfig;
 use axiom_dmap_vm::dmap::DmapAttestation;
 use axiom_dmap_vm::AvmInterpreter;
-use axiom_core_logic::types::{PublicInputs, ValidationResult};
+use axiom_core_logic::types::{PublicInputs, PublicOutputs, ValidationResult};
 use ed25519_dalek::{Signer, SigningKey};
 
 /// Process-global AVM, loaded once at `setup()`. Browser is single
@@ -97,6 +97,20 @@ fn execute_and_attest(
     now_secs: u64,
     label: &str,
 ) -> Result<(bool, Vec<u8>), String> {
+    execute_and_attest_full(interp, inputs, core_id, client_private_key, now_secs, label)
+        .map(|(accepted, proof, _outputs)| (accepted, proof))
+}
+
+/// [`execute_and_attest`] that also returns Core's `PublicOutputs` (the CL5
+/// redeem leg needs them — Fork Settlement W7e-a). Same bytes, same checks.
+fn execute_and_attest_full(
+    interp: &AvmInterpreter,
+    inputs: PublicInputs,
+    core_id: [u8; 32],
+    client_private_key: Option<&[u8]>,
+    now_secs: u64,
+    label: &str,
+) -> Result<(bool, Vec<u8>, PublicOutputs), String> {
     // CBOR (not JSON) for the input hash — must stay byte-equivalent to
     // Lambda's recompute. JSON map ordering / float repr is non-
     // deterministic. [[feedback_no_json_in_protocol_path]].
@@ -117,12 +131,12 @@ fn execute_and_attest(
             "[wasm {label}] Core rejected: result={:?} reason={:?}",
             result.outputs.result, result.outputs.rejection_reason,
         )));
-        return Ok((false, Vec::new()));
+        return Ok((false, Vec::new(), result.outputs));
     }
 
     let trace = match result.dmap_trace {
         Some(ref t) => t,
-        None => return Ok((true, Vec::new())),
+        None => return Ok((true, Vec::new(), result.outputs)),
     };
 
     let input_hash = *blake3::hash(&inputs_for_hash).as_bytes();
@@ -156,7 +170,7 @@ fn execute_and_attest(
     let mut proof = Vec::new();
     ciborium::ser::into_writer(&attestation, &mut proof)
         .map_err(|e| format!("CBOR encode {label} attestation: {e}"))?;
-    Ok((true, proof))
+    Ok((true, proof, result.outputs))
 }
 
 /// Fulfil `IoRequest::RunCl1`: build CL1 inputs (wasm-local builder) + run
@@ -164,10 +178,11 @@ fn execute_and_attest(
 /// on Core reject (graceful degradation, mirrors desktop `run_cl1`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_cl1(
-    tx_json: &[u8],
-    current_state_json: &[u8],
+    tx: &axiom_core_logic::types::Transaction,
+    current_state: Option<&axiom_core_logic::types::WalletState>,
     prev_receipts_cbor: &[&[u8]],
     fact_chain_cbor: Option<&[u8]>,
+    fact_certificates: &[axiom_core_logic::types::VBCProofBundle],
     client_private_key: &[u8],
     now_secs: u64,
 ) -> Result<Vec<u8>, String> {
@@ -178,10 +193,11 @@ pub fn run_cl1(
     };
     let (_accepted, proof) = with_interpreter(|interp, core_id| {
         let inputs = crate::cl1_inputs::build_cl1_inputs(
-            tx_json,
-            current_state_json,
+            tx,
+            current_state,
             prev_receipts_cbor,
             fact_chain_cbor,
+            fact_certificates,
             core_id,
         )?;
         execute_and_attest(interp, inputs, core_id, sk, now_secs, "CL1")
@@ -192,22 +208,36 @@ pub fn run_cl1(
 /// Fulfil `IoRequest::RunCl5`: build the canonical CL5 attestation inputs
 /// via the single-source `build_cl5_attestation_inputs` (the same function
 /// Lambda recomputes against — CLAUDE.md §12), run them through the AVM,
-/// and return the signed DMAP attestation bytes. Empty on Core reject
-/// (graceful degradation, mirrors desktop `run_cl5`).
+/// and return the run ([`axiom_sdk_core::Cl5Run`]: the signed DMAP
+/// attestation bytes — empty on Core reject, graceful degradation, mirrors
+/// desktop `run_cl5` — plus the inputs it ran and Core's outputs, which the
+/// redeem leg needs, Fork Settlement W7e-a).
 #[allow(clippy::too_many_arguments)]
-pub fn run_cl5(
+pub fn run_cl5_full(
     receiver_pk: &[u8],
     cheque_bundle_cbor: &[u8],
     current_balance: u64,
     wallet_seq: u64,
     current_hibernation: u64, // YPX-020 — receiver's hibernation_until (web wallet must supply)
+    // §5.2.2c — the wallet's stake lock. CL5 refuses a redeem while it is held
+    // (KI#133), so the browser must supply it for the same local pre-check the
+    // desktop SDK does. (Since 2026-10-01 every CL5 run anchors this DECLARED
+    // value to the receiver's last receipt — Fable review F-1(b); Lambda's row
+    // is no longer substituted for it.)
+    current_wall_clock_lock: u64,
+    current_emission_claimed_epoch: u64, // §4.2a — the sixth §15 field, same rule as the lock
+    current_stake_floor_until: u64, // ValidatorJoin §6b.13 — the seventh §15 field, same rule
+    current_wallet_format: axiom_core_logic::types::WalletFormat, // §6b.13 — the format block
     state_id: [u8; 32],
+    // Fable review 2026-10-01 F-1(b) — the receiver's last k-signed receipt
+    // (empty for a first-time receiver); the envelope ships the same value.
+    prev_receipts: alloc::vec::Vec<axiom_core_logic::types::Receipt>,
     cheque_claim_proof_cbor: Option<&[u8]>,
     txid_attestation_cbor: Option<&[u8]>,
     oods_attestation_cbor: Option<&[u8]>, // YPX-022 §2.2.2 — hibernation-exit gate reading
     client_private_key: &[u8],
     now_secs: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<axiom_sdk_core::Cl5Run, String> {
     use axiom_core_logic::types::{ChequeBundle, ChequeClaimProof, NablaTxidAttestation};
 
     let bundle: ChequeBundle = ciborium::de::from_reader(cheque_bundle_cbor)
@@ -240,14 +270,19 @@ pub fn run_cl5(
         Some(client_private_key)
     };
 
-    let (_accepted, proof) = with_interpreter(|interp, core_id| {
+    let (_accepted, proof, inputs, outputs) = with_interpreter(|interp, core_id| {
         let inputs = axiom_core_logic::cl5_inputs::build_cl5_attestation_inputs(
             receiver_pk,
             &bundle,
             current_balance,
             wallet_seq,
             current_hibernation,
+            current_wall_clock_lock,
+            current_emission_claimed_epoch,
+            current_stake_floor_until,
+            current_wallet_format,
             state_id,
+            prev_receipts,
             claim,
             txid_att,
             // YPX-021 §8.2 / YPX-022 §2.2.2 — the reading rides the register
@@ -258,7 +293,14 @@ pub fn run_cl5(
             oods_att,
             core_id,
         );
-        execute_and_attest(interp, inputs, core_id, sk, now_secs, "CL5")
+        // W7e-a: keep the inputs the AVM ran — the redeem leg is built from them.
+        let kept = inputs.clone();
+        execute_and_attest_full(interp, inputs, core_id, sk, now_secs, "CL5")
+            .map(|(a, p, o)| (a, p, kept, o))
     })??;
-    Ok(proof)
+    Ok(axiom_sdk_core::Cl5Run {
+        proof,
+        inputs: alloc::boxed::Box::new(inputs),
+        outputs: alloc::boxed::Box::new(outputs),
+    })
 }

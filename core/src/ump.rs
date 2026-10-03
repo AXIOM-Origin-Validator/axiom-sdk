@@ -82,6 +82,14 @@ pub fn build_genesis_claim_transaction(
     nonce: u64,
     epoch: u64,
     core_id: [u8; 32],
+    // §5.2.3 — the SUBSIDY TIER. 0 = the ordinary §17.11 genesis airdrop
+    // (what every pre-existing caller means); 2 = Foundation, 3 = Community.
+    //
+    // ⚠ THE TIER SELECTS THE `TxKind`, and Core pins each kind to its own
+    // amount. A tier-3 amount sent as a plain `GenesisClaim` is refused with
+    // `GenesisClaimInvalidAmount` — measured from a real browser claim on
+    // 2026-09-07, before this parameter existed.
+    stake_claim_tier: u8,
 ) -> SdkResult<Transaction> {
     use ed25519_dalek::Signer;
 
@@ -96,9 +104,19 @@ pub fn build_genesis_claim_transaction(
             SdkError::fatal(ErrorCode::InternalError, "genesis state_id not 32 bytes")
         })?;
 
-    // Byte-exact signing message with the genesis bind appended
-    // (is_heal=false, is_genesis_claim=true).
-    let signing_message = crate::send::build_signing_message_full(
+    // ── §5.2.3 the tier selects the kind — MIRRORS `axiom_sdk::send` ────────
+    //
+    // ONE mapping, stated the same way in both drivers (`sdk/client/src/send.rs`
+    // does exactly this). A browser claim that skipped it built a plain
+    // GenesisClaim carrying a tier-3 AMOUNT, and Core refused it with
+    // `GenesisClaimInvalidAmount`: the kind and the amount are pinned to each
+    // other, so signalling the tier only at the register is not enough.
+    let claim_kind = crate::send::claim_kind_for_tier(stake_claim_tier);
+
+    // Byte-exact signing message — Core's builder (KI#55). ⚠ THE DISCRIMINANT IS
+    // BOUND for every claim kind, so an intermediary cannot RE-LABEL the claim
+    // after signing — relabelling is how a tier-3 claim would become a tier-2 draw.
+    let signing_message = crate::send::signing_message(
         &consumed_state_id,
         1,
         address,
@@ -107,8 +125,8 @@ pub fn build_genesis_claim_transaction(
         reference,
         nonce,
         epoch,
-        false,
-        true,
+        None,
+        claim_kind.clone(),
     );
 
     let sk_bytes: [u8; 32] = private_key.try_into().map_err(|_| {
@@ -117,7 +135,6 @@ pub fn build_genesis_claim_transaction(
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&sk_bytes);
     let client_sig = signing_key.sign(&signing_message).to_bytes().to_vec();
 
-    let owner_proof = crate::send::compute_owner_proof(private_key, &signing_message)?;
 
     Ok(Transaction {
         consumed_state_id,
@@ -131,9 +148,8 @@ pub fn build_genesis_claim_transaction(
         nonce,
         epoch,
         client_sig,
-        owner_proof: Some(owner_proof),
         core_id,
-        kind: TxKind::GenesisClaim,
+        kind: claim_kind,
         ..Default::default()
     })
 }
@@ -161,8 +177,8 @@ pub fn build_send_transaction(
 ) -> SdkResult<Transaction> {
     use ed25519_dalek::Signer;
 
-    // Normal send: is_heal=false, is_genesis_claim=false (no bind appended).
-    let signing_message = crate::send::build_signing_message(
+    // Normal send: no kind bind (Core's builder, KI#55).
+    let signing_message = crate::send::signing_message(
         &consumed_state_id,
         wallet_seq,
         sender_address,
@@ -171,7 +187,8 @@ pub fn build_send_transaction(
         reference,
         nonce,
         epoch,
-        false,
+        None,
+        TxKind::Normal,
     );
     let sk_bytes: [u8; 32] = private_key.try_into().map_err(|_| {
         SdkError::fatal(ErrorCode::InternalError, "private key not 32 bytes")
@@ -180,7 +197,6 @@ pub fn build_send_transaction(
         .sign(&signing_message)
         .to_bytes()
         .to_vec();
-    let owner_proof = crate::send::compute_owner_proof(private_key, &signing_message)?;
 
     Ok(Transaction {
         consumed_state_id,
@@ -194,7 +210,6 @@ pub fn build_send_transaction(
         nonce,
         epoch,
         client_sig,
-        owner_proof: Some(owner_proof),
         core_id,
         kind: TxKind::Normal,
         // YPX-001 §1.5.1: the receiver's consent token on a re-initiated
@@ -207,12 +222,21 @@ pub fn build_send_transaction(
     })
 }
 
-/// Build the typed [`Transaction`] for a heal (`kind = Heal`, self-send,
-/// `is_heal` bind in the signing message). Two modes via `burn_target`:
-/// `None` = CLARA TX_HEAL (re-anchor a poisoned state); `Some(tx_id)` =
-/// scar-burn (resolve the scarred FACT link `tx_id`). The depth-gate
-/// exemption is `is_heal && sender==receiver`, so receiver == sender here
-/// even for burn (the post-fix shape; NOT BURN_ADDRESS).
+/// Build the typed [`Transaction`] for a heal-family round. Two modes via
+/// `burn_target` on a `kind = Heal` round:
+/// `None` = CLARA TX_HEAL (re-anchor a poisoned state: `kind = Heal`,
+/// self-send, `is_heal` bind); `Some(tx_id)` = scar-burn (resolve the scarred
+/// FACT link `tx_id`) in the YPX-001 §1.5.4 shape — `receiver = BURN_ADDRESS`,
+/// `kind = Normal`, no heal bind — the only shape Nabla's provenance burn exit
+/// can recognise (only `receiver_wallet_id` is k-bound at Nabla).
+/// ⚠ Corrected 2026-10-01 (KI#241 F-2b, RULE 3 shape 7): this said "receiver ==
+/// sender here even for burn (the post-fix shape; NOT BURN_ADDRESS)" because
+/// the depth-gate exemption was `is_heal && sender==receiver` only. Core now
+/// exempts the `BURN_ADDRESS`+target burn too (F-9.4, `validation.rs` Step
+/// 0b'), and the self-send burn made every browser burn invisible to Nabla.
+/// (The native SDK keeps the self-send as a depth-refused FALLBACK —
+/// `sdk/client/src/heal.rs::ScarBurnShape`; the browser round has none: it runs
+/// against the rotated Core only.)
 #[allow(clippy::too_many_arguments)]
 pub fn build_heal_transaction(
     private_key: &[u8],
@@ -239,25 +263,25 @@ pub fn build_heal_transaction(
 ) -> SdkResult<Transaction> {
     use ed25519_dalek::Signer;
 
-    let burn_bytes = burn_target.unwrap_or([0u8; 32]);
-    // Heal/burn → is_heal=true (AXIOM_HEAL_BIND); HAL re-anchor/complete →
-    // is_heal=false plus the HAL bind appended. Single owner of the byte
-    // layout in crate::send so the message can't drift from Core's
-    // compute_signing_message (validation.rs).
-    let is_heal_bind = matches!(kind, TxKind::Heal);
-    let mut signing_message = crate::send::build_burn_signing_message(
+    // KI#241 F-2b — a scar burn is the YPX-001 §1.5.4 BURN_ADDRESS shape.
+    let scar_burn = burn_target.is_some() && matches!(kind, TxKind::Heal);
+    let receiver: &str = if scar_burn { axiom_core_logic::types::BURN_ADDRESS } else { address };
+    let kind = if scar_burn { TxKind::Normal } else { kind };
+    // Heal → AXIOM_HEAL_BIND; HAL re-anchor / RECALL / pool claims → their own
+    // bind; a scar burn (Normal) → none. Core's OWN builder (KI#55), so the
+    // message cannot drift from compute_signing_message (validation.rs).
+    let signing_message = crate::send::signing_message(
         &consumed_state_id,
         wallet_seq,
         address,
-        address,
+        receiver,
         amount,
         reference,
         nonce,
         epoch,
-        &burn_bytes,
-        is_heal_bind,
+        burn_target,
+        kind.clone(),
     );
-    crate::send::append_hal_signing_bind(&mut signing_message, &kind);
     let sk_bytes: [u8; 32] = private_key.try_into().map_err(|_| {
         SdkError::fatal(ErrorCode::InternalError, "private key not 32 bytes")
     })?;
@@ -265,21 +289,19 @@ pub fn build_heal_transaction(
         .sign(&signing_message)
         .to_bytes()
         .to_vec();
-    let owner_proof = crate::send::compute_owner_proof(private_key, &signing_message)?;
 
     Ok(Transaction {
         consumed_state_id,
         client_pk: public_key.to_vec(),
         sender_wallet_id: String::from(address),
         wallet_seq,
-        receiver_wallet_id: String::from(address),
+        receiver_wallet_id: String::from(receiver),
         receiver_address: None,
         amount,
         reference: String::from(reference),
         nonce,
         epoch,
         client_sig,
-        owner_proof: Some(owner_proof),
         burn_target_tx_id: burn_target,
         core_id,
         kind,
@@ -291,9 +313,16 @@ pub fn build_heal_transaction(
 /// Build the typed [`RedeemRequestEnvelope`] — the **canonical
 /// construction site** (Rule 2 of `scripts/check_typed_wire_drift.sh`).
 /// The `RedeemMachine` assembles the inputs and calls here; it must NOT
-/// construct the struct literal itself. `overlapped_signatures` is empty
-/// (redeem has no S-ABR overlap); `fact_witness_sigs` carries the
-/// accumulated witness sigs from the redeem round.
+/// construct the struct literal itself. `fact_witness_sigs` carries the
+/// accumulated witness sigs from the redeem round (also its S-ABR overlap
+/// carrier at a fresh validator); `prev_receipts` is the receiver's LAST
+/// k-signed receipt — `[]` for a first-time receiver — which Core CL5 anchors
+/// the declared `current_state` to (Fable review 2026-10-01 F-1(b)).
+///
+/// ⚠ WRONG READING, corrected 2026-10-01 (RULE 0 §4): this builder set
+/// `overlapped_signatures: Vec::new()` with the note "redeem has no S-ABR
+/// overlap". YP §17.3.1.4 says redeem S-ABR is identical to the send path's; the
+/// field was a ghost nothing could verify. It is replaced by `prev_receipts`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_redeem_envelope(
     cheque_bundle: ChequeBundle,
@@ -306,6 +335,7 @@ pub fn build_redeem_envelope(
     cheque_claim_proof: Option<ChequeClaimProof>,
     oods_attestation: Option<axiom_core_logic::types::NablaOodsAttestation>,
     fact_witness_sigs: Vec<WitnessSig>,
+    prev_receipts: Vec<axiom_core_logic::types::Receipt>,
 ) -> RedeemRequestEnvelope {
     RedeemRequestEnvelope {
         request_id: String::new(),
@@ -313,7 +343,7 @@ pub fn build_redeem_envelope(
         cheque_bundle,
         receiver_pk,
         current_state: Some(current_state),
-        overlapped_signatures: Vec::new(),
+        prev_receipts,
         receiver_sig,
         validator_hints: Vec::new(),
         receiver_fact_chain,
@@ -351,6 +381,10 @@ pub fn build_genesis_witness_request(
         Vec::new(),    // prev_receipts — genesis has none
         0,             // claimed_balance_for_sabr — genesis from zero
         0,             // claimed_hibernation_until — genesis is never hibernating
+        0,             // claimed_wall_clock_lock — a genesis wallet holds no stake lock (§5.2.2c)
+        0,             // claimed_emission_claimed_epoch — a genesis wallet has never claimed (§4.2a)
+        0,             // claimed_stake_floor_until — a genesis claim is the first tx; no floor (§6b.13)
+        axiom_core_logic::types::WalletFormat::CURRENT, // claimed_wallet_format (§6b.13)
         offered_fee,
         validator_hints,
         None,          // sender_fact_chain — genesis has no prior chain
@@ -359,6 +393,10 @@ pub fn build_genesis_witness_request(
         None,          // clara_attestation — no CLARA recovery on genesis
         None,          // oods_attestation — genesis claim carries no reading (YPX-021 Phase 1)
         None,          // recall_attestation — genesis is not a recall (YPX-022)
+        None,          // fob_claim_attestation — genesis is not a fee claim (§10.0)
+        None,          // claimant_vbc — §17.11 airdrop is not a subsidy claim
+        None,          // vbc_request — genesis is not a certificate request
+        Vec::new(),    // fact_certificates — no chain yet, nothing to bind (YP §26.17.6.5)
     )
 }
 
@@ -401,6 +439,15 @@ pub fn build_witness_request(
     prev_receipts: Vec<axiom_core_logic::types::Receipt>,
     claimed_balance_for_sabr: u64,
     claimed_hibernation_until: u64,
+    // §5.2.2c: the wallet's stake lock. Sits next to `claimed_hibernation_until`
+    // because `compute_state_hash` binds the PAIR — declaring one without the
+    // other reproduces neither the k-signed hash nor the bug it hides.
+    claimed_wall_clock_lock: u64,
+    claimed_emission_claimed_epoch: u64, // §4.2a — the sixth §15 field, same rule as the lock
+    // ValidatorJoin §6b.13 — the wallet's floor and format block, declared for
+    // the same reason as the lock: `compute_state_hash` binds them.
+    claimed_stake_floor_until: u64,
+    claimed_wallet_format: axiom_core_logic::types::WalletFormat,
     offered_fee: u64,
     validator_hints: Vec<ValidatorHint>,
     sender_fact_chain: Option<axiom_core_logic::types::FactChain>,
@@ -411,16 +458,37 @@ pub fn build_witness_request(
     // YPX-022 RECALL: the Nabla-stamped, txid-bound attestation Core CL2
     // requires on a `kind=Recall` self-send. `None` for sends/heal/HAL.
     recall_attestation: Option<axiom_core_logic::types::RecallAttestation>,
+    // §10.0 FOB fee-claim: the Nabla pool/linkage attestation Core CL2
+    // requires on a `kind=ValidatorWithdrawalMint` self-send. `None` for
+    // every other operation.
+    fob_claim_attestation: Option<axiom_core_logic::types::FobClaimAttestation>,
+    // §5.2.2b: the CLAIMANT's provisional VBC, required by Core on a subsidy
+    // claim kind. `None` for every other operation.
+    claimant_vbc: Option<axiom_core_logic::types::VBCProofBundle>,
+    // §5.2.2d: the candidate's UNSIGNED certificate on a `kind=VbcRequest`
+    // round — the thing this round exists to have signed. `None` for every
+    // other operation, including a subsidy claim (which PRESENTS a cert in
+    // `claimant_vbc` rather than requesting one).
+    vbc_request: Option<axiom_core_logic::types::VBCProofBundle>,
+    // YP §26.17.6.5 B4 — the certificates the wallet holds for its chain's witnesses.
+    fact_certificates: Vec<axiom_core_logic::types::VBCProofBundle>,
 ) -> WitnessRequest {
     WitnessRequest {
         request_id: String::new(),
         oods_attestation,
         recall_attestation,
+        fob_claim_attestation,
+        claimant_vbc,
+        vbc_request,
         transaction,
         overlapped_signatures,
         prev_receipts,
         claimed_balance_for_sabr,
         claimed_hibernation_until,
+        claimed_wall_clock_lock,
+        claimed_emission_claimed_epoch,
+        claimed_stake_floor_until,
+        claimed_wallet_format,
         requester_address: String::new(),
         offered_fee,
         validator_hints,
@@ -428,6 +496,7 @@ pub fn build_witness_request(
         commitment_hash: None,
         group_member_index: None,
         sender_fact_chain,
+        fact_certificates,
         cl1_execution_proof,
         auth_hash: None,
         audit_confirmation: None,
@@ -475,7 +544,7 @@ mod tests {
         // claim now reads the tier from the address (§10.5), so a stub won't parse.
         let addr_owned = axiom_core_logic::wallet_id::generate_wallet_id("dev@axiom.internal", "42", &pk).unwrap();
         let addr = addr_owned.as_str();
-        let tx = build_genesis_claim_transaction(&sk, &pk, addr, 1_000, "sdk", 42, 99, [0u8; 32])
+        let tx = build_genesis_claim_transaction(&sk, &pk, addr, 1_000, "sdk", 42, 99, [0u8; 32], 0)
             .expect("build tx");
         let req = build_genesis_witness_request(tx, Vec::new(), 100, vec![1, 2, 3], Vec::new());
 
@@ -502,12 +571,12 @@ mod tests {
         let addr_owned = axiom_core_logic::wallet_id::generate_wallet_id("dev@axiom.internal", "42", &pk).unwrap();
         let addr = addr_owned.as_str();
         let tx =
-            build_genesis_claim_transaction(&sk, &pk, addr, 500, "ref", 7, 8, [9u8; 32]).expect("tx");
+            build_genesis_claim_transaction(&sk, &pk, addr, 500, "ref", 7, 8, [9u8; 32], 0).expect("tx");
 
         // Rebuild the exact signing message and verify the client_sig.
         // Catches any drift between the builder and the signed bytes.
-        let msg = crate::send::build_signing_message_full(
-            &tx.consumed_state_id, 1, addr, addr, 500, "ref", 7, 8, false, true,
+        let msg = crate::send::signing_message(
+            &tx.consumed_state_id, 1, addr, addr, 500, "ref", 7, 8, None, TxKind::GenesisClaim,
         );
         let vk = VerifyingKey::from_bytes(&pk).expect("vk");
         let sig = Signature::from_slice(&tx.client_sig).expect("sig");
@@ -515,7 +584,6 @@ mod tests {
 
         assert_eq!(tx.kind, TxKind::GenesisClaim);
         assert_eq!(tx.client_sig.len(), 64);
-        assert!(tx.owner_proof.is_some());
         assert_eq!(tx.core_id, [9u8; 32]);
     }
 
@@ -526,10 +594,9 @@ mod tests {
         // claim now reads the tier from the address (§10.5), so a stub won't parse.
         let addr_owned = axiom_core_logic::wallet_id::generate_wallet_id("dev@axiom.internal", "42", &pk).unwrap();
         let addr = addr_owned.as_str();
-        let a = build_genesis_claim_transaction(&sk, &pk, addr, 500, "ref", 7, 8, [0u8; 32]).unwrap();
-        let b = build_genesis_claim_transaction(&sk, &pk, addr, 500, "ref", 7, 8, [0u8; 32]).unwrap();
+        let a = build_genesis_claim_transaction(&sk, &pk, addr, 500, "ref", 7, 8, [0u8; 32], 0).unwrap();
+        let b = build_genesis_claim_transaction(&sk, &pk, addr, 500, "ref", 7, 8, [0u8; 32], 0).unwrap();
         assert_eq!(a.client_sig, b.client_sig);
-        assert_eq!(a.owner_proof, b.owner_proof);
         assert_eq!(a.consumed_state_id, b.consumed_state_id);
     }
 
@@ -546,7 +613,7 @@ mod tests {
             },
             receiver_pk: vec![1, 2, 3],
             current_state: None,
-            overlapped_signatures: Vec::new(),
+            prev_receipts: Vec::new(),
             receiver_sig: vec![4, 5, 6],
             validator_hints: Vec::new(),
             receiver_fact_chain: None,

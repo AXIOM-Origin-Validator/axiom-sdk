@@ -52,6 +52,90 @@ pub struct RedeemResult {
     /// permitted redemption despite an unconfirmed / pending /
     /// unavailable verification.
     pub fact_state: FactState,
+    /// ForkSettlement §4 / R3 (KI#221, SDK wave 5) — whether the cheque's
+    /// ORIGIN registration had SETTLED in the txid attestation this redeem
+    /// carried into CL5 (Core `fact::origin_settle_ready_at` /
+    /// `origin_settled_link`, link form, under the cheque's class).
+    /// INFORMATIONAL ONLY: a redeem of an unsettled origin inherits a TRANSIENT
+    /// scar that clears by itself once the origin settles (the receiver's next
+    /// send sweeps it; meanwhile such a send returns `ScarSettling`). Whether to
+    /// redeem now or wait is the APPLICATION's policy (RULE 5B) — the SDK never
+    /// delays a redeem on its own. See [`OriginSettlement`].
+    pub origin_settlement: OriginSettlement,
+    /// Fork Settlement W7e — the register ack's `provenance` (§9k rulings 1 +
+    /// 3), `None` when no ack was received (register skipped / pending) or
+    /// the node did not report one. `Held` is ALSO recorded on the wallet so
+    /// `diagnose()` offers the burn exit; the SDK never burns (RULE 5B).
+    pub provenance: Option<NablaProvenance>,
+}
+
+/// Fork Settlement W7d/W7e — what the Nabla register ack reports about the
+/// wallet's NEW state (`RegistrationAck.provenance`, UX only: unsigned,
+/// never a Core input). A held redeem is ACCEPTED; the hold is discovered
+/// here, at the next Nabla interaction (§9k ruling 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NablaProvenance {
+    /// Grounded in the node's records, no hold.
+    Ok,
+    /// Not judgeable yet — the existing "settling" UX (retry later).
+    Wait,
+    /// Descends from a fork: the HELD receives' cheque txids. Burning EXACTLY
+    /// one such cheque's amount (a burn of its FACT link) releases that one
+    /// receive. Empty = no cheque listed: the wallet itself forked
+    /// (unburnable), or > 32 roots collapsed into Nabla's burn LEDGER that
+    /// burning every scarred link pays down (KI#241 F-9, 2026-10-01).
+    Held(Vec<[u8; 32]>),
+}
+
+/// The ONE binding-facing form of a result's provenance (FFI / Python / WASM):
+/// `("ok" | "settling" | "held" | "not_reported", held cheque txids as hex)`.
+/// `Wait` is reported as `"settling"` — the existing retry-later UX.
+pub fn provenance_parts(p: Option<&NablaProvenance>) -> (&'static str, Vec<String>) {
+    match p {
+        None => ("not_reported", Vec::new()),
+        Some(NablaProvenance::Ok) => ("ok", Vec::new()),
+        Some(NablaProvenance::Wait) => ("settling", Vec::new()),
+        Some(NablaProvenance::Held(v)) => ("held", v.iter().map(hex::encode).collect()),
+    }
+}
+
+/// ForkSettlement §4 (R3, KI#221) — the settle state of a cheque's origin as ONE
+/// Nabla node attested it (the one whose attestation the redeem carried).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginSettlement {
+    /// The origin's registration settled — the redeem link inherits no scar
+    /// (Core CL5 skips it, `origin_settled_cl5`).
+    Settled,
+    /// Registered, not yet settled: settles in this many SECONDS on the
+    /// vouching node's clock (`ready_at − nabla_tick`; a duration, never a
+    /// timestamp to compare with a local clock). The redeem link carries a
+    /// transient inherited scar until then.
+    SettlesIn(u64),
+    /// No verifiable settle vouch (not registered, contested, registrant
+    /// banned, or the attestation failed the signature / NBC pre-verify).
+    /// The inherited scar is real unless another node later vouches.
+    Unvouched,
+    /// ForkSettlement §9p — the node SIGNED that the origin is HELD (it
+    /// descends from a fork or a held receive in its records): the inherited
+    /// scar is real; waiting will not clear it (burn is the exit).
+    Held,
+    /// No txid attestation was fetched for this redeem (dev genesis / k=0
+    /// offline paths).
+    NotQueried,
+}
+
+/// The ONE binding-facing form of an [`OriginSettlement`] (FFI / Python / WASM,
+/// RULE 1 — the three bindings carried a copy each until ForkSettlement §9p
+/// added `Held`): `("settled" | "settling" | "unvouched" | "held" |
+/// "not_queried", settles-in seconds — `Some` only for "settling")`.
+pub fn origin_settlement_parts(o: OriginSettlement) -> (&'static str, Option<u64>) {
+    match o {
+        OriginSettlement::Settled => ("settled", None),
+        OriginSettlement::SettlesIn(s) => ("settling", Some(s)),
+        OriginSettlement::Unvouched => ("unvouched", None),
+        OriginSettlement::Held => ("held", None),
+        OriginSettlement::NotQueried => ("not_queried", None),
+    }
 }
 
 /// State of a redeem's resulting FACT link.
@@ -97,6 +181,16 @@ pub struct HealSummary {
     pub issues_fixed: u32,
     /// Whether the wallet is now fully healthy.
     pub healthy: bool,
+    /// KI#124: tx hexes the supplemental sweep dropped on the mesh's explicit
+    /// "conflicting state transition" verdict — proven-permanent dead
+    /// siblings; the caller's burn policy may act on these immediately.
+    pub permanent_conflicts: Vec<String>,
+    /// KI#204: tx hexes of scarred links that are ANCESTORS in this wallet's own
+    /// chain — Nabla adopted a later head over them and refuses their register.
+    /// They are real, k-witnessed history awaiting Nabla's Backfill; a burn
+    /// policy MUST NOT treat them as burn-eligible (burning one destroys
+    /// legitimately witnessed money to escape a gap in the protocol).
+    pub awaiting_backfill: Vec<String>,
 }
 
 /// A cheque (pending or redeemed), returned by `wallet.list_cheques()`.
@@ -249,7 +343,14 @@ pub struct WalletStatus {
     pub balance_axc: String,
     /// Wallet health: "healthy", "scarred", "poisoned", "needs_heal".
     pub health: String,
-    /// Number of FACT links missing nabla_confirmation (unscarred).
+    /// Number of FACT links missing nabla_confirmation.
+    ///
+    /// ⚠ READ AS 0 / NON-ZERO ONLY — never threshold on it. The magnitude
+    /// plateaus (a `> 4` policy was a live bug, CLAUDE.md #14) and the two
+    /// scar definitions in this tree disagree on fully-witnessed-but-
+    /// unregistered links. Drive recovery off `diagnose()`, which returns an
+    /// ACTION. (The old doc said "(unscarred)", which read as the opposite of
+    /// what this counts.)
     pub scar_count: u32,
     /// Current wallet sequence number.
     pub wallet_seq: u64,
@@ -291,4 +392,232 @@ pub struct DiagnoseAction {
     pub call: String,
     /// Optional context: txid, cheque_id, validator name, etc.
     pub detail: String,
+}
+
+// ── KI#38 — the ONE faithful-K3Receipt builder ──────────────────────────────
+
+/// Build the faithful `K3Receipt` from the canonical `Receipt` — the ONE
+/// place that copies every commitment-bound field onto the wire receipt.
+///
+/// KI#38 final root cause (2026-08-01): this copy existed TWICE (imperative
+/// `axiom_sdk::nabla` path + the `genesis_claim` machine path) and both
+/// copied `oods_flag` + `is_dev_class` but MISSED `confidence_index` when
+/// P3.6 added the CI fold to `compute_receipt_commitment`. Every k=3 send
+/// therefore shipped `confidence_index: None`; nabla's §5b recompute and
+/// `verify_seq_proof` folded different bytes than the k validators signed,
+/// so all 3 (valid!) `receipt_commitment_sig`s "failed"
+/// (`proof=CARRIED-BUT-FAILED`) and send seq-advances could never replicate
+/// over flood/AE. Classic Pattern-1 parallel-builder drift
+/// (`AXIOM_GUIDE_CodeQuality.md`); fixed by consolidating here. If the
+/// commitment ever gains another input, add the copy HERE and the test in
+/// `k3_receipt_from_canonical_carries_all_commitment_inputs` fails until
+/// you do.
+pub fn k3_receipt_from_canonical(
+    old_state: &[u8],
+    new_state: &[u8],
+    witness_sigs: &[ciborium::Value],
+    tx_amount: u64,
+    r: &axiom_core_logic::types::Receipt,
+) -> axiom_core_logic::nabla_wire::K3Receipt {
+    // KI#200 — re-align (heal) fee_breakdown fix. A heal/re-align re-announces
+    // an ALREADY-witnessed state transition to a Nabla node that missed it; by
+    // construction it declares `tx_amount == 0` (heal.rs `register_with_nabla(..,
+    // 0, ..)` at every re-register site). Carrying the canonical receipt's
+    // ORIGINAL `fee_breakdown` on that zero-amount announce trips Nabla's
+    // fee-cap: `validate_fee_breakdown(0, non_empty)` derives a per-validator
+    // cap of `0 * 30 * k == 0`, so ANY fee share exceeds it and the register is
+    // refused (InvalidReceipt / validator_reject — the soak's heal-recovery
+    // stalls). This is why the fix is here and not a Nabla-side skip:
+    //
+    //   * SAFE — `fee_breakdown` is NOT bound by the k=3 signatures.
+    //     `compute_receipt_commitment` (crypto.rs) folds txid/state_hash/
+    //     new_wallet_seq/commitment_hash/epoch/is_dev_class/confidence/
+    //     sender_state and NOTHING else; emptying the fees leaves every
+    //     commitment input — and therefore the sigs — intact. Nabla's cap check
+    //     (registration.rs, gated `if !fee_breakdown.is_empty()`) is the ONLY
+    //     fee guard, so a Nabla-side skip would open a forged-fee hole; emptying
+    //     the fees here passes the cap legitimately (the check goes INERT on
+    //     empty — its own documented contract) with no guard removed.
+    //   * CORRECT — the transition's fees were accounted at its ORIGINAL k=3
+    //     witness round (the witnessing validators' §19.6 ledgers, AE-converged),
+    //     keyed by txid. Nabla's fee-ledger recording is itself gated on
+    //     non-empty fees, so a re-align has never been the accounting event; this
+    //     restores the pre-KI#185 heal shape (empty skeleton) while KEEPING the
+    //     KI#185 commitment fields (state_hash/commitment_hash/…) that the
+    //     faithful-receipt sig verify needs.
+    //
+    // `tx_amount == 0` uniquely identifies the re-align: every value-moving
+    // register (send/redeem/genesis-claim) declares a positive amount, and a
+    // zero-amount register with fees can NEVER pass Nabla's cap (cap 0) anyway —
+    // so this is also the only shape under which such a register could succeed.
+    let is_realign = tx_amount == 0;
+    let wire_fee_breakdown = if is_realign {
+        alloc::vec::Vec::new()
+    } else {
+        r.fee_breakdown.clone()
+    };
+    let mut rt = axiom_core_logic::nabla_wire::K3Receipt::from_witness_values_with_fees(
+        old_state,
+        new_state,
+        witness_sigs,
+        tx_amount,
+        r.state_hash,
+        r.new_wallet_seq,
+        r.commitment_hash,
+        r.epoch,
+        wire_fee_breakdown,
+    );
+    rt.oods_flag = r.oods_flag;
+    rt.is_dev_class = r.is_dev_class;
+    rt.confidence_index = r.confidence_index.clone();
+    rt.sender_state = r.sender_state; // §32.3 — commitment-bound; must be copied
+    rt
+}
+
+#[cfg(test)]
+mod k3_canonical_tests {
+    use super::*;
+
+    /// Every input `compute_receipt_commitment` folds must survive the
+    /// canonical→K3Receipt copy, byte-for-byte: recomputing the commitment
+    /// from the K3Receipt's fields must reproduce the commitment computed
+    /// from the canonical Receipt's fields. This is the test that fails if
+    /// a future commitment input is added to `Receipt` but not copied here
+    /// (the exact KI#38 miss: `confidence_index`).
+    #[test]
+    fn k3_receipt_from_canonical_carries_all_commitment_inputs() {
+        use axiom_core_logic::compute::compute_receipt_commitment;
+        use axiom_core_logic::types::{ConfidenceIndex, OodsFlag, Receipt};
+
+        let txid = [0xE0u8; 32];
+        let mut r = Receipt {
+            sender_state: None,
+            txid,
+            state_hash: [0x77; 32],
+            produced_state_id: [0; 32],
+            new_wallet_seq: 2,
+            commitment_hash: [0xB2; 32],
+            sdid: [0; 32],
+            lineage_hash: [0; 32],
+            core_version: String::new(),
+            core_id: [0; 32],
+            witness_sigs: Vec::new(),
+            epoch: 1_785_585_191,
+            fact_proof: None,
+            required_k: 0,
+            receipt_commitment: [0; 32],
+            fee_breakdown: Vec::new(),
+            is_dev_class: false,
+            oods_flag: None,
+            confidence_index: None,
+        };
+        r.oods_flag = Some(OodsFlag { tick: 1_785_585_189, oods_size: 11, healthy: true });
+        r.confidence_index = Some(ConfidenceIndex {
+            wallet_pk: alloc::vec![0xE8; 32],
+            last_k3_at: 1_785_585_191,
+            ark_tx_count_since_k3: 0,
+            k3_balance: 8_970_000_000,
+            ark_tx_mean_amount: 0,
+            ark_validator_count: 5,
+            has_fact_scar: false,
+            has_any_k3: true,
+            conflict_count: 0,
+            validator_signature: alloc::vec::Vec::new(),
+            issuer_validator_pk: alloc::vec::Vec::new(),
+        });
+
+        let signed = compute_receipt_commitment(
+            &r.txid, &r.state_hash, r.new_wallet_seq, &r.commitment_hash,
+            r.epoch, r.is_dev_class, r.oods_flag.as_ref(), r.confidence_index.as_ref(),
+            r.sender_state.as_ref(),
+        );
+
+        let rt = k3_receipt_from_canonical(&[0x01; 32], &[0x02; 32], &[], 0, &r);
+        let recomputed = compute_receipt_commitment(
+            &txid, &rt.state_hash, rt.new_wallet_seq, &rt.commitment_hash,
+            rt.epoch, rt.is_dev_class, rt.oods_flag.as_ref(), rt.confidence_index.as_ref(),
+            rt.sender_state.as_ref(),
+        );
+        assert_eq!(
+            signed, recomputed,
+            "K3Receipt lost a commitment-bound field in the canonical copy \
+             (KI#38 class: seq proofs will fail CARRIED-BUT-FAILED mesh-wide)"
+        );
+        // The specific KI#38 miss, asserted by name:
+        assert!(rt.confidence_index.is_some(), "confidence_index must ride the wire receipt");
+        assert!(rt.oods_flag.is_some());
+    }
+
+    /// KI#200 — a re-align (heal) declares `tx_amount == 0`; its wire receipt
+    /// MUST drop the canonical fee_breakdown so Nabla's zero-amount fee-cap
+    /// (`validate_fee_breakdown(0, ..)`, cap 0) does not refuse it, while a
+    /// value-moving register (positive amount) MUST keep its fees. Emptying the
+    /// fees is safe because `fee_breakdown` is not a commitment input — asserted
+    /// alongside by recomputing the commitment for both shapes.
+    #[test]
+    fn realign_drops_fees_valuemove_keeps_them_ki200() {
+        use axiom_core_logic::compute::compute_receipt_commitment;
+        use axiom_core_logic::types::{FeeShare, Receipt};
+
+        let mut r = Receipt {
+            sender_state: None,
+            txid: [0x11; 32],
+            state_hash: [0x22; 32],
+            produced_state_id: [0; 32],
+            new_wallet_seq: 4,
+            commitment_hash: [0x33; 32],
+            sdid: [0; 32],
+            lineage_hash: [0; 32],
+            core_version: String::new(),
+            core_id: [0; 32],
+            witness_sigs: Vec::new(),
+            epoch: 1_785_585_191,
+            fact_proof: None,
+            required_k: 0,
+            receipt_commitment: [0; 32],
+            fee_breakdown: alloc::vec![
+                FeeShare { validator_id: [0xA1; 32], amount: 900 },
+                FeeShare { validator_id: [0xA2; 32], amount: 900 },
+                FeeShare { validator_id: [0xA3; 32], amount: 900 },
+            ],
+            is_dev_class: false,
+            oods_flag: None,
+            confidence_index: None,
+        };
+
+        // Re-align: amount 0 → fees dropped (so Nabla's cap goes inert on empty).
+        let realign = k3_receipt_from_canonical(&[0x01; 32], &[0x02; 32], &[], 0, &r);
+        assert!(
+            realign.fee_breakdown.is_empty(),
+            "KI#200: a zero-amount re-align must ship an EMPTY fee_breakdown, \
+             else Nabla's cap (0*30*k = 0) refuses every fee share"
+        );
+
+        // Value-moving: positive amount → fees preserved verbatim (still cap-checked).
+        let valuemove = k3_receipt_from_canonical(&[0x01; 32], &[0x02; 32], &[], 60_000, &r);
+        assert_eq!(
+            valuemove.fee_breakdown.len(), 3,
+            "a value-moving register must keep its canonical fee_breakdown"
+        );
+
+        // Dropping the fees does not disturb the commitment (fees aren't bound):
+        // both shapes recompute to the SAME commitment as the canonical receipt.
+        let signed = compute_receipt_commitment(
+            &r.txid, &r.state_hash, r.new_wallet_seq, &r.commitment_hash,
+            r.epoch, r.is_dev_class, r.oods_flag.as_ref(), r.confidence_index.as_ref(),
+            r.sender_state.as_ref(),
+        );
+        for rt in [&realign, &valuemove] {
+            let recomputed = compute_receipt_commitment(
+                &r.txid, &rt.state_hash, rt.new_wallet_seq, &rt.commitment_hash,
+                rt.epoch, rt.is_dev_class, rt.oods_flag.as_ref(), rt.confidence_index.as_ref(),
+                rt.sender_state.as_ref(),
+            );
+            assert_eq!(
+                signed, recomputed,
+                "KI#200: dropping/keeping fees must not change the k-signed commitment"
+            );
+        }
+        let _ = &mut r;
+    }
 }

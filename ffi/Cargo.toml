@@ -29,27 +29,27 @@ serde_json = { workspace = true }
 # `sdk_loaded_core_id` hex-encodes the 32-byte BLAKE3 for display.
 hex = { workspace = true }
 # `axiom_core_logic::version::CANONICAL_CORE_ID` lives here.
-axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a" }
+axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-d1e5cb67" }
 # Canonical AXC/L$/atom formatters. Mac wallet's Swift formatBalance
 # and formatAxcOnly used to duplicate this logic in Swift, drifted,
 # and hit an Int32/UInt64 underflow (0.842 AXC rendered as
 # "0.-169934592 AXC" — 2026-05-26 tester report). Now the Swift
 # formatters delegate to `format_axc` / `format_ldollar` exposed by
 # this crate via the FFI free functions below.
-axiom-denomination = { git = "https://github.com/AXIOM-Origin-Validator/axiom-lib", tag = "lib-v3.3.0" }
+axiom-denomination = { git = "https://github.com/AXIOM-Origin-Validator/axiom-lib", tag = "lib-v3.7.1" }
 
 # UNCLE SAM bilateral notification protocol — sealed-and-signed
 # NotifyCheques exchanged peer-to-peer between bank UNCLE SAM clients.
 # Mac binds these four FFI calls (load_operator_key / wrap / unwrap /
 # peek_signer) to avoid reimplementing PGP envelope semantics in Swift.
-axiom-pgp-envelope = { git = "https://github.com/AXIOM-Origin-Validator/axiom-uncle", tag = "uncle-v3.3.0" }
+axiom-pgp-envelope = { git = "https://github.com/AXIOM-Origin-Validator/axiom-uncle", tag = "uncle-v3.7.1" }
 
 # UNCLE SAM peer-to-peer wire types + canonical-bytes helper. Mac binds
 # `unclesam_wire_notify_cheques_canonical_bytes` so the ed25519
 # signature input layout is never reimplemented in Swift — that
 # reimplementation is the single most likely source of future
 # sender_signature verification mismatches.
-axiom-unclesam-wire = { git = "https://github.com/AXIOM-Origin-Validator/axiom-uncle", tag = "uncle-v3.3.0" }
+axiom-unclesam-wire = { git = "https://github.com/AXIOM-Origin-Validator/axiom-uncle", tag = "uncle-v3.7.1" }
 
 [[bin]]
 name = "uniffi-bindgen"

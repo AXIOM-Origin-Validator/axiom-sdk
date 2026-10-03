@@ -31,11 +31,39 @@ use axiom_sdk_core::errors::{ErrorCode, SdkError, SdkResult};
 /// `elf_bytes` is consumed only on the fallback path.
 pub(crate) fn acquire_avm(elf_bytes: Vec<u8>) -> Arc<AvmInterpreter> {
     if crate::runtime::is_initialized() {
-        if let Some(cached) = crate::runtime::runtime().avm.get() {
-            return cached.clone();
-        }
+        // Compile the JIT ONCE per process and reuse it for every op.
+        // `warm_jit()` may have populated this already; if it didn't — the
+        // Python SDK and the soak harness never call it — `get_or_init`
+        // compiles on first use and caches, so we never pay a *fresh* per-op
+        // build. That matters beyond the ~8s latency: a fresh AvmInterpreter
+        // per operation accumulates ~60 MB each (Cranelift's executable JIT
+        // mapping is not reclaimed on drop), leaking until a long-lived
+        // process OOMs — the endurance soak died exactly this way. One cached
+        // instance holds a single mapping for the process lifetime.
+        return crate::runtime::runtime()
+            .avm
+            .get_or_init(|| Arc::new(AvmInterpreter::new(elf_bytes, [0u8; 32])))
+            .clone();
     }
+    // No runtime (tests / tooling that skip setup()): single-shot, uncached —
+    // these do one execution and exit, so there is nothing to accumulate.
     Arc::new(AvmInterpreter::new(elf_bytes, [0u8; 32]))
+}
+
+/// Full result of a CL execute-and-attest run — everything
+/// [`execute_and_attest`] returns PLUS Core's `PublicOutputs` and the
+/// two DMAP hashes. The Ark offline driver needs the outputs
+/// (`ark_send_fact_chain`, `produced_state_id`, `new_balance`, …) and
+/// the hashes (they're cheque-commitment inputs via
+/// `ark_sender_build_cheque`); CL1/CL5 keep the narrow tuple.
+pub(crate) struct ClExecution {
+    pub accepted: bool,
+    /// CBOR-encoded signed `DmapAttestation`; empty on reject / no trace.
+    pub execution_proof: Vec<u8>,
+    pub rejection_reason: Option<ValidationError>,
+    pub outputs: axiom_core_logic::types::PublicOutputs,
+    pub input_hash: [u8; 32],
+    pub output_hash: [u8; 32],
 }
 
 /// Run the built `PublicInputs` through the AVM with DMAP trace
@@ -58,6 +86,23 @@ pub(crate) fn execute_and_attest(
     label: &str,
     log_path: &str,
 ) -> SdkResult<(bool, Vec<u8>, Option<ValidationError>)> {
+    let full = execute_and_attest_full(avm, inputs, core_id, client_private_key, label, log_path)?;
+    Ok((full.accepted, full.execution_proof, full.rejection_reason))
+}
+
+/// The single owner of the execute/attest block (see module header).
+/// [`execute_and_attest`] is the narrow wrapper; this variant also
+/// hands back `PublicOutputs` + the DMAP input/output hashes for
+/// callers that consume Core's outputs directly (the Ark finalize +
+/// offline-trade driver).
+pub(crate) fn execute_and_attest_full(
+    avm: &Arc<AvmInterpreter>,
+    inputs: axiom_core_logic::types::PublicInputs,
+    core_id: [u8; 32],
+    client_private_key: Option<&[u8]>,
+    label: &str,
+    log_path: &str,
+) -> SdkResult<ClExecution> {
     // Save inputs for hash computation (before execute consumes them).
     // CBOR not JSON — JSON's HashMap ordering / escaping / float
     // representation is non-deterministic enough to produce false-positive
@@ -108,16 +153,31 @@ pub(crate) fn execute_and_attest(
                     });
             }
 
+            // The two DMAP hashes — computed unconditionally (they're
+            // returned in ClExecution for the Ark cheque commitment,
+            // which needs them even when the caller discards the proof).
+            let input_hash = *blake3::hash(&inputs_for_hash).as_bytes();
+            let output_hash = {
+                let mut buf = Vec::new();
+                ciborium::into_writer(&result.outputs, &mut buf)
+                    .unwrap_or_else(|e| panic!("CBOR encode {} outputs: {}", label, e));
+                *blake3::hash(&buf).as_bytes()
+            };
+
             // Build DMAP attestation from trace
-            let proof = if accepted {
+            // ADVERSARY SIMULATION (test-only, feature `adversary-sim`, default OFF):
+            // env AXIOM_ADVERSARY_ATTEST_REJECTED=1 attests a REJECTED run too — an
+            // attacker's rewritten SDK ships a proof of whatever it ran, and Lambda
+            // verifies the attestation structurally (CoreID + input binding), not
+            // the client's verdict. Used ONLY by `tests/f1_redeem_floor_escape.py`
+            // to make the VALIDATORS' Core judge a forged declared state (RULE 5:
+            // the client's own refusal is a courtesy, not the defence).
+            #[cfg(feature = "adversary-sim")]
+            let attest = accepted || std::env::var("AXIOM_ADVERSARY_ATTEST_REJECTED").is_ok_and(|v| v == "1");
+            #[cfg(not(feature = "adversary-sim"))]
+            let attest = accepted;
+            let proof = if attest {
                 if let Some(ref trace) = result.dmap_trace {
-                    let input_hash = *blake3::hash(&inputs_for_hash).as_bytes();
-                    let output_hash = {
-                        let mut buf = Vec::new();
-                        ciborium::into_writer(&result.outputs, &mut buf)
-                            .unwrap_or_else(|e| panic!("CBOR encode {} outputs: {}", label, e));
-                        *blake3::hash(&buf).as_bytes()
-                    };
                     // Derive client's Ed25519 PK for attestation identity
                     let (client_pk, client_sk_opt) = if let Some(sk_bytes) = client_private_key {
                         if sk_bytes.len() >= 32 {
@@ -168,7 +228,14 @@ pub(crate) fn execute_and_attest(
                 Vec::new()
             };
 
-            Ok((accepted, proof, rejection_reason))
+            Ok(ClExecution {
+                accepted,
+                execution_proof: proof,
+                rejection_reason,
+                outputs: result.outputs,
+                input_hash,
+                output_hash,
+            })
         }
         Err(e) => {
             // AVM execution error — not a protocol reject, an actual error

@@ -47,7 +47,11 @@ const WALLET_MAGIC: &[u8; 4] = b"AXWL";
 /// set both recover orphan responses instead of leaving them stranded
 /// in `inbox/new/`). No `#[serde(default)]` per CLAUDE.md §13 — v2
 /// wallets MUST fail to deserialize and the operator regenerates.
-const WALLET_FORMAT_VERSION: u16 = 4;
+/// v6 (2026-10-01, ValidatorJoin §6b.13): adds `stake_floor_until` and the
+/// Core `WalletFormat` block (`wallet_format`) to `WalletState`,
+/// `AnchoredSnapshot` and `DeclaredAnchor` — §15 state-hash fields. No
+/// `serde(default)`: a v5 file does not load (the rotation wipes).
+const WALLET_FORMAT_VERSION: u16 = 6;
 
 /// The main wallet handle. Holds in-memory state and a lock guard.
 ///
@@ -177,6 +181,28 @@ pub struct PendingRegistration {
     /// no re-witnessing is needed.
     #[serde(with = "hex_bytes")]
     pub witness_sigs_cbor: Vec<u8>,
+    /// KI#185 — the CBOR of the canonical `Receipt` for THIS transition.
+    ///
+    /// The k=3 signatures were made over the REAL commitment inputs, so a retry
+    /// that ships the legacy skeleton `K3Receipt` (zeroed `state_hash`,
+    /// `commitment_hash`, `new_wallet_seq`, `epoch`) is refused by Nabla with
+    /// "invalid k=3 receipt: signature verification failed" — measured on every
+    /// sweep of `soak_r15` / `soak_r16`, which made the whole supplemental
+    /// recovery path dead. The retry ships THIS receipt instead.
+    ///
+    /// `serde(default)`: an entry queued before this field existed decodes as
+    /// `None` and is reported as unrecoverable-by-sweep rather than retried
+    /// forever (its round is long over; nothing can rebuild its receipt).
+    #[serde(default)]
+    pub receipt_cbor: Option<Vec<u8>>,
+    /// KI#185 — the transaction amount this register carried.
+    ///
+    /// Nabla validates the receipt's `fee_breakdown` against the register's
+    /// AMOUNT (`validate_fee_breakdown`, an unlogged refusal), so a retry that
+    /// ships the receipt's fee slots with amount 0 is rejected: a 500-atom slot
+    /// "exceeds" a zero-amount cap. Measured 2026-09-16 on the live wallets.
+    #[serde(default)]
+    pub tx_amount: Option<u64>,
     /// Whether this was a genesis claim (uses `register_with_nabla_genesis`
     /// instead of the normal `register_with_nabla` on retry — different
     /// is_genesis_claim bit on the Registration message).
@@ -189,6 +215,51 @@ pub struct PendingRegistration {
     /// Unix seconds of the most recent retry attempt. Used with `attempts`
     /// to compute the exponential backoff window.
     pub last_attempt_at: u64,
+    /// ForkSettlement wave 2a — the leg this transition's register carries
+    /// (`Registration::preimage`). Nabla's door step 5b′ refuses any register
+    /// whose leg does not reproduce the k-signed commitment/txid, and neither
+    /// the receipt nor the FACT link holds `receiver_wallet_id` / `nonce`, so
+    /// a retry can only be rebuilt from THIS. Mandatory — no default (§13): a
+    /// wallet file holding a pre-wave-2a pending entry does not load (the
+    /// ceremony wipes; nothing pre-wave-2a can register anyway).
+    pub preimage: axiom_core_logic::nabla_wire::LegPreimage,
+    /// KI#232 — the §15 anchored state the FIRST register attempt declared,
+    /// captured when the entry is queued (the wallet is then at exactly this
+    /// transition's produced state). A LATE retry used to declare the wallet's
+    /// CURRENT balance: after a later send that is another state's balance, so
+    /// Nabla could not recompute this leg's produced state (`leg_is_state_bound`
+    /// false, `producer_binding_refused`), never admitted it as a producer, and
+    /// every later origin of this wallet stayed ungrounded — a receiver's
+    /// inherited scar never settled (live 2026-09-29, ypx001 step [5]).
+    /// Mandatory — no default (§13), same rule as `preimage`.
+    pub declared: DeclaredAnchor,
+}
+
+/// KI#232 — the anchored fields a register declares for its produced state
+/// (`build_register_message`'s declared_* inputs). ONE capture point:
+/// [`Wallet::declared_anchor`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeclaredAnchor {
+    pub balance: u64,
+    pub hibernation_until: u64,
+    pub wall_clock_lock: u64,
+    pub emission_claimed_epoch: u64,
+    /// ValidatorJoin §6b.13 — the floor and format block of the declared state.
+    pub stake_floor_until: u64,
+    pub wallet_format: axiom_core_logic::types::WalletFormat,
+}
+
+/// ForkSettlement wave 2a — the leg of the transition that produced the
+/// wallet's CURRENT state, recorded in the same save as the commit so the
+/// heal-path divergence re-align (`heal.rs::reregister_diverged_tip`) can
+/// re-register the tip even when the original register never ran (the
+/// killed-mid-round case). Keyed by the produced state so a stale record can
+/// never be attached to a different transition.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TipLeg {
+    #[serde(with = "hex_bytes")]
+    pub new_state_id: Vec<u8>,
+    pub preimage: axiom_core_logic::nabla_wire::LegPreimage,
 }
 
 impl PendingRegistration {
@@ -280,8 +351,9 @@ pub struct RecallRecord {
 /// The wallet's last FULLY k-witnessed, §15-anchored state — a trustless local
 /// checkpoint the wallet can always fall back to (NO Nabla). Captured at every
 /// `commit_protocol_transition` whose receipt anchors the committed (balance,
-/// seq, hibernation) — i.e. send/redeem happy paths; the genesis deferred-balance
-/// commit doesn't anchor and is skipped. `revert_to_last_anchored` restores it
+/// seq, hibernation) — i.e. send/redeem happy paths, and since KI#251 the claim's
+/// send (~~"the genesis deferred-balance commit doesn't anchor and is skipped"~~ —
+/// it did not anchor only because Core credited the claim at the send). `revert_to_last_anchored` restores it
 /// when a send hits CL1 `StateNotAnchored` (local state drifted from the wallet's
 /// own last receipt — the 007/041 diverged-stuck class). Reverting to the
 /// wallet's OWN k-signed receipt is §14-legal (NOT adopting network state); the
@@ -292,6 +364,14 @@ pub struct RecallRecord {
 pub struct AnchoredSnapshot {
     pub balance: u64,
     pub hibernation_until: u64,
+    /// §5.2.2c — part of the anchored state, so a revert restores it too.
+    pub wall_clock_lock: u64,
+    /// §4.2a — the sixth anchored field (design AXIOM_DESIGN_ValidatorEmission.md).
+    #[serde(default)]
+    pub emission_claimed_epoch: u64,
+    /// ValidatorJoin §6b.13 — anchored fields, restored by a revert like the rest.
+    pub stake_floor_until: u64,
+    pub wallet_format: axiom_core_logic::types::WalletFormat,
     /// CBOR of the anchoring `Receipt` (carries produced_state_id + new_wallet_seq).
     pub receipt_cbor: Vec<u8>,
 }
@@ -319,6 +399,29 @@ pub struct WalletState {
     /// re-derives the witnessed state_hash (which binds it) and the CL2 gate can
     /// reject WalletHibernating in-window. No serde(default) — WALLET_FORMAT v4.
     pub hibernation_until: u64,
+    /// §5.2.2c: the wall-clock lock on this wallet's CURRENT state — "cannot send
+    /// before T" (0 = unlocked). Stamped by a subsidy claim's redeem, released only
+    /// by TIME. Replayed in `current_state` on every tx exactly like
+    /// `hibernation_until`, because Core's §15 anchor binds it into the witnessed
+    /// state_hash. PERMANENT field, never retired. No serde(default) — WALLET_FORMAT v5.
+    pub wall_clock_lock: u64,
+    /// §4.2a (2026-09-14) — the emission epoch this wallet last claimed its
+    /// contribution share for (0 = never); the SIXTH field of Core's §15 anchor,
+    /// replayed in `current_state` on every tx like the two above and set from
+    /// Core's outputs after an `EmissionClaim` registers. `serde(default)`: a
+    /// wallet written before the field is of another network anyway (formula change).
+    #[serde(default)]
+    pub emission_claimed_epoch: u64,
+    /// ValidatorJoin §6b.13 (KI#225) — the STAKE FLOOR on this wallet's CURRENT
+    /// state (0 = none): while live, a debit may not take the wallet below 500
+    /// AXC. Set from Core's outputs by the wallet's own floor-bearing
+    /// `VbcRequest`, replayed in `current_state` on every tx (a §15 field).
+    /// No serde(default) — WALLET_FORMAT v6.
+    pub stake_floor_until: u64,
+    /// §6b.13 — the Core wallet-format block of the CURRENT state (always
+    /// `WalletFormat::CURRENT` today; Core refuses any other). Replayed in
+    /// `current_state` on every tx. No serde(default) — WALLET_FORMAT v6.
+    pub wallet_format: axiom_core_logic::types::WalletFormat,
     pub email: String,
 
     /// YPX-010 §10.5 single-keypair: this wallet's YPX-007 tier `(k, proof_type)`.
@@ -342,6 +445,17 @@ pub struct WalletState {
     // to protocol-internal types that evolve independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_receipt: Option<Vec<u8>>,
+    /// YPX-010 §12 — the OFFLINE (Ark k=0) chain-tip receipt. Distinct from
+    /// `last_receipt`, which is ALWAYS the last k=3 VALIDATOR receipt (its
+    /// meaning everywhere else — never polluted with a k=0 receipt). During
+    /// offline ⟠ trading the wallet's registered/validator anchor
+    /// (`last_receipt`) stays put — no validator witnessed anything — while
+    /// each offline op advances THIS pointer, which the offline CL1 continuity
+    /// check reads. Kept always-populated (no fallback): every k≥3 validator round that
+    /// moves `last_receipt` syncs `ark_prev` to it (they converge at
+    /// settlement); offline ops move only `ark_prev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ark_prev: Option<Vec<u8>>,
     /// Trustless revert checkpoint — see `AnchoredSnapshot`. The last §15-anchored
     /// (balance, seq, state_id, receipt) the wallet committed under the anchor
     /// guard; partial/un-anchored commits never overwrite it.
@@ -374,8 +488,13 @@ pub struct WalletState {
     /// `NablaOodsAttestation`), cached from the register RESPONSE and
     /// carried into the NEXT send/redeem's Core inputs so Core stamps
     /// `Receipt.oods_flag`. Replaces the deleted standalone
-    /// `OodsReadingRequest` query — the client never separately queries
-    /// Nabla for it. `None` until the first register completes.
+    /// `OodsReadingRequest` query — the client does not separately query
+    /// Nabla for it, with THREE exceptions that fetch fresh and prime this cache:
+    /// a stake-locked wallet (§5.2.2c), a round Core judges on an attested tick
+    /// while this is `None` (KI#239 — a restored wallet, or register acks that
+    /// carried no reading), and a cached reading that cannot clear the §23.15
+    /// TVL floor (KI#227 — a failed register leaves it stale).
+    /// `None` until the first register completes (and after `Wallet::restore`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_oods_attestation: Option<Vec<u8>>,
     /// TARDIS depth (YPX-021 §6) from the last register ACK — this witnessing
@@ -385,6 +504,18 @@ pub struct WalletState {
     /// first register.
     #[serde(skip)]
     pub last_tardis_depth: u32,
+    /// Fork Settlement W7e (§9k) — the HELD receives (cheque txids) the latest
+    /// register ack reported (`NablaProvenance::Held`); `Some(empty)` = held
+    /// with no cheque listed (a fork — unburnable — or a > 32-root burn
+    /// LEDGER, KI#241 F-9). Set/cleared ONLY by [`Wallet::record_nabla_provenance`]
+    /// (`Ok` clears, `Wait` leaves it). Drives `diagnose()`'s burn-to-release
+    /// action; the SDK never burns on it (RULE 5B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_held: Option<Vec<[u8; 32]>>,
+    /// The provenance of the MOST RECENT register ack (transient, for the
+    /// op's result). NOT persisted.
+    #[serde(skip)]
+    pub last_ack_provenance: Option<crate::types::NablaProvenance>,
     /// YPX-022 RECALL — serde-CBOR of the most recent send()'s Transaction, so a partial
     /// (sub-quorum) send can be recalled (feed to `recall(failed_send_tx)`). `None` until
     /// the first send; persisted-with-default, not load-bearing.
@@ -408,8 +539,38 @@ pub struct WalletState {
     /// have been saved through code that emits the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_registrations: Vec<PendingRegistration>,
+    /// ForkSettlement wave 2a — see [`TipLeg`]. `None` on a fresh wallet (no
+    /// transition yet) and on a wallet last saved before wave 2a (serde reads a
+    /// missing `Option` as `None`; no `default` attribute added, §13).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tip_leg: Option<TipLeg>,
     #[serde(default)]
     pub needs_resync: bool,
+
+    /// §10.0 FOB fee-claim — TRANSIENT: the attestation the in-flight claim
+    /// tx's REGISTER must carry (`Registration.fob_claim`, Nabla verify #1 +
+    /// sweep). Set by `claim_validator_fees` just before the witnessed claim
+    /// send; TAKEN (one-shot) by the register builder. Never persisted.
+    #[serde(skip)]
+    pub fob_claim_pending: Option<axiom_core_logic::types::FobClaimAttestation>,
+    /// ╔═ BOOTSTRAP SUBSIDY — REMOVE WHEN POOLS DRAIN ═══════════════╗
+    /// Design: AXIOM_DESIGN_ValidatorJoin.md §5.2.3 / §4 step 3
+    /// ╚═════════════════════════════════════════════════════════════╝
+    /// TRANSIENT tier (2 = Foundation, 3 = Community) that the in-flight stake
+    /// claim's FACT-CONFIRM register must carry, so Nabla can route tier→pool
+    /// (`RegisterRequest.stake_claim_tier`). Exactly the `fob_claim_pending`
+    /// mechanism above and for the same reason: `register_with_nabla_inner`
+    /// already takes ~15 positional args and has four callers, and the value
+    /// belongs to ONE operation rather than to the wallet. Set by the claim
+    /// sender just before the witnessed claim send; TAKEN one-shot by the
+    /// register path. Never persisted.
+    ///
+    /// ⚠ It must ride the FACT-CONFIRM leg, not the primary register: the pool
+    /// grant fires in `fact_confirm_core` (nabla_node.rs), which is where the
+    /// airdrop claim is granted too. The primary `Registration` only gossips
+    /// pool state afterwards.
+    #[serde(skip)]
+    pub stake_claim_pending: Option<u8>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub burn_attempts: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -497,10 +658,14 @@ pub struct WalletState {
     /// wallet_key password:
     ///   auth_sk = Ed25519::from_seed(SHA3-256("AXIOM_OWNER_KEY" || wallet_key_bytes))
     ///   auth_hash = auth_sk.verify_key().to_bytes()
-    /// Stored once at wallet creation; validators check on every TX
-    /// that the `owner_proof` was signed by the matching auth_sk.
+    /// Stored once at wallet creation and used LOCALLY ONLY, by
+    /// `verify_wallet_key` (is the typed password the one this wallet was
+    /// created with?). It never reaches a validator: the on-validator
+    /// `WalletState.auth_hash` is a DIFFERENT value (`derive_owner_auth_hash`,
+    /// keyed on the private key), and since 2026-09-25 (KI#108) Core reads
+    /// that one nowhere either — the `owner_proof` signature is gone.
     /// The signing key (`auth_sk`) is NEVER persisted — it's
-    /// re-derived from the user's wallet_key on each sign.
+    /// re-derived from the user's wallet_key on demand.
     ///
     /// Mandatory in wallet format v2+. NO `serde(default)`.
     #[serde(with = "hex_bytes")]
@@ -596,24 +761,37 @@ fn decode_wallet(data: &[u8]) -> SdkResult<WalletState> {
 
 /// Derive the auth signing key from a wallet_key password (YP §39.3).
 ///
-/// Definition (matches `core/logic/src/validation.rs:615-617` comment):
+/// Definition:
 ///   auth_sk_seed = SHA3-256("AXIOM_OWNER_KEY" || wallet_key_bytes)
 ///   auth_sk      = Ed25519::SigningKey::from_bytes(auth_sk_seed)
 ///
-/// Called at create time to derive auth_hash, and at sign time to
-/// produce owner_proof. NEVER persisted — re-derived from user input.
+/// Called at create time to derive the local auth_hash (the wallet_key
+/// check). It no longer signs anything: the `owner_proof` it once produced
+/// was deleted 2026-09-25 (KI#108). NEVER persisted — re-derived from user
+/// input.
 pub(crate) fn derive_auth_sk(wallet_key: &str) -> ed25519_dalek::SigningKey {
+    owner_key_signing_key(wallet_key.as_bytes())
+}
+
+/// THE ONE builder of the `AXIOM_OWNER_KEY` preimage (KI#55, Pattern 1):
+/// `Ed25519::SigningKey::from_bytes(SHA3-256("AXIOM_OWNER_KEY" || secret))`.
+/// Two callers feed it different secrets — the wallet_key password
+/// (`derive_auth_sk`, the on-device check) and the wallet private key
+/// (`send::derive_owner_auth_hash`, the value genesis funding stores) — and
+/// until 2026-09-25 each assembled the preimage by hand. Same tag, one site.
+pub(crate) fn owner_key_signing_key(secret: &[u8]) -> ed25519_dalek::SigningKey {
     use tiny_keccak::{Hasher, Sha3};
     let mut sha3 = Sha3::v256();
     sha3.update(b"AXIOM_OWNER_KEY");
-    sha3.update(wallet_key.as_bytes());
+    sha3.update(secret);
     let mut seed = [0u8; 32];
     sha3.finalize(&mut seed);
     ed25519_dalek::SigningKey::from_bytes(&seed)
 }
 
-/// Compute auth_hash from wallet_key (YP §39.3). Stored at wallet
-/// creation; validators check this against owner_proof on every TX.
+/// Compute the local auth_hash from wallet_key (YP §39.3). Stored at wallet
+/// creation; checked by `verify_wallet_key` on this device only — no
+/// validator ever sees it (KI#108).
 pub(crate) fn compute_auth_hash(wallet_key: &str) -> [u8; 32] {
     let auth_sk = derive_auth_sk(wallet_key);
     auth_sk.verifying_key().to_bytes()
@@ -762,9 +940,9 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     /// `wallet_key` is the user's per-wallet password — distinct from
     /// the app password (which gates the UI session). The wallet_key
     /// is NOT persisted; only `auth_hash` (the Ed25519 verify-key
-    /// derived from it) is stored. Validators check `auth_hash` on
-    /// every TX; the SDK re-derives `auth_sk` from the user's typed
-    /// wallet_key at sign time to produce `owner_proof`.
+    /// derived from it) is stored, and it is checked locally by
+    /// `verify_wallet_key` — validators never see it (KI#108: the
+    /// `owner_proof` the wallet_key once signed is gone).
     ///
     /// The wallet is returned with the lock held — call `close()` when done.
     ///
@@ -847,8 +1025,8 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
         let auth_hash_bytes = compute_auth_hash(wallet_key).to_vec();
 
         // Validate wallet_id can be derived (catches bad email format)
-        let salt_hash = blake3::hash(&pk_bytes);
-        let salt = &hex::encode(salt_hash.as_bytes())[..2];
+        let salt_owned = axiom_core_logic::wallet_id::default_salt(&pk_bytes);
+        let salt = salt_owned.as_str();
         let pk_array: &[u8; 32] = pk_bytes.as_slice().try_into()
             .map_err(|_| SdkError::fatal(ErrorCode::InternalError, "pk not 32 bytes"))?;
         let _address = axiom_core_logic::wallet_id::generate_wallet_id(
@@ -861,9 +1039,13 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
         // Tier-aware genesis state_id (§10.5) — the (k_tier, proof_type_tier) make
         // the normal (k=3) and Ark (k=0) members of one keypair have DISTINCT
         // genesis states. Pre-mainnet: clean --data every rotation.
-        let genesis_state = axiom_core_logic::genesis::compute_genesis_state_id(
+        // §6c — a GENESIS STAKE WALLET (its key pk-bound to the compile-time
+        // list) opens at the ceremony-minted 1,000,000 AXC; every other wallet
+        // opens at 0. ONE builder decides, and the balance below MUST agree
+        // with what that builder hashed into the opening state.
+        let opening_balance = axiom_core_logic::genesis::genesis_opening_balance(pk_array);
+        let genesis_state = axiom_core_logic::genesis::opening_state_id_for(
             pk_array,
-            0,
             k_tier,
             proof_type_tier,
         );
@@ -871,9 +1053,14 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
         let state = WalletState {
             name: name.to_string(),
             hibernation_until: 0,
+            wall_clock_lock: 0,
+            emission_claimed_epoch: 0,
+            stake_floor_until: 0, wallet_format: axiom_core_logic::types::WalletFormat::CURRENT,
             private_key: sk_bytes,
+            fob_claim_pending: None,
+            stake_claim_pending: None,
             public_key: pk_bytes,
-            balance: 0,
+            balance: opening_balance,
             wallet_seq: 0,
             state_id: genesis_state.to_vec(),
             email: email.to_string(),
@@ -882,6 +1069,7 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
             sdk_version: SDK_VERSION.to_string(),
             contract_version: CONTRACT_VERSION.to_string(),
             last_receipt: None,
+            ark_prev: None,
             last_anchored: None,
             fact_chain: None,
             clara_attestation: None,
@@ -893,9 +1081,12 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
             nabla_hint: None,
             last_oods_attestation: None,
             last_tardis_depth: 0,
+            provenance_held: None,
+            last_ack_provenance: None,
             last_send_tx_cbor: None,
             recall_records: Vec::new(),
             pending_registrations: Vec::new(),
+            tip_leg: None,
             needs_resync: false,
             burn_attempts: BTreeMap::new(),
             abandoned_scars: Vec::new(),
@@ -1021,7 +1212,12 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
         let state = WalletState {
             name: name.to_string(),
             hibernation_until: 0,
+            wall_clock_lock: 0,
+            emission_claimed_epoch: 0,
+            stake_floor_until: 0, wallet_format: axiom_core_logic::types::WalletFormat::CURRENT,
             private_key: private_key.to_vec(),
+            fob_claim_pending: None,
+            stake_claim_pending: None,
             public_key: public_key.to_vec(),
             balance,
             wallet_seq,
@@ -1034,6 +1230,7 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
             sdk_version: SDK_VERSION.to_string(),
             contract_version: CONTRACT_VERSION.to_string(),
             last_receipt: last_receipt.map(|b| b.to_vec()),
+            ark_prev: last_receipt.map(|b| b.to_vec()),
             last_anchored: None,
             fact_chain: fact_chain.map(|b| b.to_vec()),
             clara_attestation: None,
@@ -1045,9 +1242,12 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
             nabla_hint: None,
             last_oods_attestation: None,
             last_tardis_depth: 0,
+            provenance_held: None,
+            last_ack_provenance: None,
             last_send_tx_cbor: None,
             recall_records: Vec::new(),
             pending_registrations: Vec::new(),
+            tip_leg: None,
             needs_resync: false,
             burn_attempts: BTreeMap::new(),
             abandoned_scars: Vec::new(),
@@ -1293,8 +1493,8 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
 
     /// Get wallet info for display.
     pub fn info(&self) -> SdkResult<WalletInfo> {
-        let salt_hash = blake3::hash(&self.state.public_key);
-        let salt = &hex::encode(salt_hash.as_bytes())[..2];
+        let salt_owned = axiom_core_logic::wallet_id::default_salt(&self.state.public_key);
+        let salt = salt_owned.as_str();
         let pk_array: &[u8; 32] = self.state.public_key.as_slice().try_into()
             .map_err(|_| SdkError::fatal(ErrorCode::InternalError, "pk not 32 bytes"))?;
 
@@ -1342,6 +1542,7 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
             "poisoned"
         } else if has_garbage {
             "needs_heal"
+        // ⚠ scar count: use 0 / NON-0 only. Never threshold — it plateaus (CLAUDE.md #14) and core/SDK disagree.
         } else if scar_count > 0 {
             "scarred"
         } else {
@@ -1376,6 +1577,25 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
         })
     }
 
+    /// The interrupted-redeem marker path (YP-SDK §4.6a). ONE owner — the
+    /// client's redeem/send guards and `diagnose()` all read it from here, so
+    /// the filename cannot drift between the code that WRITES the lockout and
+    /// the code that TELLS the user about it.
+    pub fn pending_redeem_marker_path(&self) -> alloc::string::String {
+        alloc::format!("{}/pending_redeem.cheque", self.dir())
+    }
+
+    /// The evidence that lets the marked retry ADOPT rather than re-ask
+    /// (YP-SDK §4.6a item 3a). Same one-owner rule.
+    pub fn pending_redeem_evidence_path(&self) -> alloc::string::String {
+        alloc::format!("{}/pending_redeem.evidence.json", self.dir())
+    }
+
+    /// The interrupted send round (YP-SDK §4.6). Same one-owner rule.
+    pub fn pending_round_path(&self) -> alloc::string::String {
+        alloc::format!("{}/pending_round/current.cbor", self.dir())
+    }
+
     /// Analyze wallet state and return prioritized recovery actions.
     ///
     /// Pure local read — no network calls. Returns an empty list if the
@@ -1384,6 +1604,56 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     pub fn diagnose(&self) -> SdkResult<Vec<crate::types::DiagnoseAction>> {
         use crate::types::DiagnoseAction;
         let mut actions = Vec::new();
+
+        // ── Interrupted rounds come FIRST — they BLOCK every other op ──────
+        //
+        // Design ruling, 2026-08-24: *"there is no reason letting every new developer
+        // go through it over and over again — the SDK should take good measure
+        // on it first."* The §14 rule fixes WHO decides to act (the app, never
+        // the SDK); it does not say the app must REDISCOVER what to do. An app
+        // that follows `diagnose()` — which CLAUDE.md §14 already prescribes as
+        // the recovery driver — is now simply TOLD, and never has to learn the
+        // 24h self-lockout the hard way.
+        //
+        // The lockout it prevents (measured, run 9, 2026-08-24): a redeem that
+        // reached the §4.6 pre-flight has REGISTERED a cheque-claim, and Nabla
+        // correctly reports that claim back as REDEEMED (it cannot tell the
+        // claimant from an attacker). A retry that re-queries therefore refuses
+        // itself for CHEQUE_CLAIM_EXPIRY_TICKS (~24h). Retrying the MARKED
+        // cheque reuses the round's own evidence and adopts instead.
+        if let Ok(Some(cid)) = self.storage.read(&self.pending_redeem_marker_path()) {
+            let cheque_id = alloc::string::String::from_utf8_lossy(&cid).into_owned();
+            if !cheque_id.is_empty() {
+                actions.push(DiagnoseAction {
+                    action: "redeem".to_string(),
+                    reason: alloc::format!(
+                        "An interrupted REDEEM of cheque {} is outstanding. Until it is \
+                         retried, send() and every OTHER redeem() are refused \
+                         (PendingRoundOutstanding) — that guard is what stops a stale-state \
+                         divergence. Retry THIS cheque: the SDK reuses the round's own \
+                         attestation and claim proof and adopts the committed result. If it \
+                         can never succeed, discard_pending_redeem() releases the wallet \
+                         (the cheque stays redeemable).",
+                        cheque_id
+                    ),
+                    call: "redeem".to_string(),
+                    detail: cheque_id,
+                });
+            }
+        }
+        if let Ok(Some(_)) = self.storage.read(&self.pending_round_path()) {
+            actions.push(DiagnoseAction {
+                action: "resume".to_string(),
+                reason: "An interrupted SEND round is persisted and may already have \
+                         COMMITTED at the validators. Resume it — a NEW send from the same \
+                         state would be a same-seq divergence, which is why send() refuses \
+                         while it stands. resume_send() sweeps the maildir for late replies \
+                         and completes the SAME tx; discard_pending_round() abandons it."
+                    .to_string(),
+                call: "resume_send".to_string(),
+                detail: alloc::string::String::new(),
+            });
+        }
 
         // Poisoned committers are a heal-able condition ONLY when
         // paired with garbage_state_ids. `heal()`'s CLARA TX_HEAL gate
@@ -1426,19 +1696,27 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
             });
         }
 
-        // YPX-001 §1.5.1a — inherited taint is INFORMATIONAL here: no user
-        // action fixes it (not burnable, not registrable by this wallet).
-        // The send pre-flight sweep resolves it automatically once the
-        // ORIGIN txid is attested (healed or burned at the origin). Until
-        // then this wallet's sends re-gate at the consent check.
+        // YPX-001 §1.5.1a/§1.5.1b — inherited taint is INFORMATIONAL here: this
+        // wallet cannot register someone else's origin. It clears by itself once
+        // the ORIGIN's registration SETTLES (Core `fact::origin_settled_link`;
+        // the send pre-flight sweep splices the settled attestation, and a send
+        // made while an origin is registered-but-unsettled returns `ScarSettling`
+        // with the seconds to wait — ForkSettlement §4, wave 5). An origin that
+        // never settles is CONTESTED (a fork was registered): the scar is real
+        // and the holder's only exit is to burn the link (`list_scars`, §1.5.4).
+        // ~~"resolves automatically when the origin txid heals or burns"~~ —
+        // WRONG since 2026-09-28 (KI#221, ForkSettlement §3.1): an upstream
+        // heal/burn/REDEEMED never clears it; only a SETTLED registration does.
         let inherited = self.count_inherited_scars();
         if inherited > 0 {
             actions.push(DiagnoseAction {
                 action: "inherited_scar_wait".to_string(),
                 reason: format!(
-                    "{} inherited scar source(s) unresolved — money received from \
-                     scarred provenance; resolves automatically when the origin \
-                     txid heals or burns (checked on every send)",
+                    "{} inherited scar source(s) unresolved — money received whose \
+                     origin has not SETTLED at Nabla; it clears by itself once the \
+                     origin's registration settles (sends meanwhile return \
+                     ScarSettling with the seconds to wait). If it never settles the \
+                     origin is contested: burn the link (list_scars)",
                     inherited,
                 ),
                 call: "none".to_string(),
@@ -1446,8 +1724,57 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
             });
         }
 
+        // Fork Settlement W7e (§9k) — a register ack reported this wallet's
+        // state HELD (it descends from a double-spend). The exit is the
+        // holder's: burn EXACTLY the held receive's amount (Nabla M4 releases
+        // that one receive). Offered, never done (RULE 5B). The amount is the
+        // FACT link of the cheque txid (a redeem link's tx_id IS the cheque
+        // txid); an already-burned link is not offered again.
+        if let Some(held) = self.provenance_held() {
+            let chain: Option<axiom_core_logic::types::FactChain> = self.state.fact_chain
+                .as_ref()
+                .and_then(|b| ciborium::from_reader(b.as_slice()).ok());
+            if held.is_empty() {
+                actions.push(DiagnoseAction {
+                    action: "held".to_string(),
+                    // KI#241 F-9 (2026-10-01): an empty list is EITHER the wallet's own fork
+                    // (no burn releases it) OR > 32 held/pending receives collapsed into
+                    // Nabla's burn LEDGER (`Root::Overflow { owed }`), which burning every
+                    // scarred link pays down. ⚠ Was "no burn can release" for both.
+                    reason: "Nabla reports this wallet held without listing a cheque: either \
+                             the wallet itself forked (no burn can release that), or it holds \
+                             more than 32 held/pending receives — then burning every scarred \
+                             link (burn_scars) pays Nabla's burn ledger down and releases it. \
+                             Payments sent from it are not vouched meanwhile."
+                        .to_string(),
+                    call: "none".to_string(),
+                    detail: String::new(),
+                });
+            }
+            for txid in held {
+                let link = chain.as_ref().and_then(|c| c.links.iter().find(|l| &l.tx_id == txid));
+                if link.is_some_and(|l| l.burn_proof.is_some()) {
+                    continue;
+                }
+                let amount = link
+                    .map(|l| axiom_denomination::format_axc(l.amount))
+                    .unwrap_or_else(|| "the amount".to_string());
+                actions.push(DiagnoseAction {
+                    action: "burn".to_string(),
+                    reason: format!(
+                        "This payment traces back to a double-spend and is held. \
+                         Burn {} of cheque {} to release your wallet.",
+                        amount, hex::encode(txid),
+                    ),
+                    call: "burn".to_string(),
+                    detail: hex::encode(txid),
+                });
+            }
+        }
+
         // Check FACT chain scars
         let scar_count = self.count_fact_scars();
+        // ⚠ scar count: use 0 / NON-0 only. Never threshold — it plateaus (CLAUDE.md #14) and core/SDK disagree.
         if scar_count > 0 {
             let fact_depth = self.fact_chain_depth();
             if fact_depth >= crate::constants::FACT_MAX_DEPTH as u32 {
@@ -1461,6 +1788,12 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
                     call: "burn".to_string(),
                     detail: String::new(),
                 });
+            // ⚠ THE ONLY PLACE THE MAGNITUDE IS READ, and it is a
+            // RECOMMENDATION ORDER, not a gate: few scars -> try the
+            // non-destructive supplemental register first, many -> recommend
+            // burn. It fails SAFE (a miscount biases toward register, which
+            // destroys nothing) and the caller still decides. Do not copy this
+            // pattern: everywhere else, 0 / non-0. CLAUDE.md #14.
             } else if scar_count <= 2 {
                 // Few scars — try supplemental registration first
                 actions.push(DiagnoseAction {
@@ -2116,6 +2449,27 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
 
     /// Count FACT links missing nabla_confirmation (scarred links).
     /// CBOR-only — JSON fallback removed (see fact_chain_depth comment).
+    /// ⚠ TREAT THE RESULT AS 0 / NON-ZERO. NEVER THRESHOLD ON THE MAGNITUDE.
+    ///
+    /// It IS a real count — it filters links and counts them — but the NUMBER is
+    /// not a reliable signal, for two measured reasons:
+    ///
+    ///  1. SCARS PLATEAU. A wallet whose later registrations succeed sits at a
+    ///     fixed count forever. A `scar_count > 4` client policy was a LIVE BUG
+    ///     (soak `s2r96563`): 3/50 wallets ended stuck at exactly 4, never crossed
+    ///     the threshold, never healed, and stayed permanently diverged from Nabla.
+    ///     CLAUDE.md #14 records the fix — drive recovery off `diagnose()`, which
+    ///     reports an ACTION, not a magnitude.
+    ///  2. THE NUMBER IS LAYER-DEPENDENT. There are two definitions of "scarred"
+    ///     in this tree and they disagree on the common case (a link fully
+    ///     witnessed whose Nabla registration failed): `FactChain::scar_count()` in
+    ///     core additionally requires `witnesses.len() < required_k`, which the
+    ///     Quorum Gate makes unreachable. Measured 2026-09-17: one wallet, SDK says
+    ///     1, core says 0.
+    ///
+    /// So `== 0` and `> 0` are the only safe comparisons. Anything that reads the
+    /// magnitude is relying on a quantity two layers cannot agree on and that stops
+    /// growing on its own.
     pub fn count_fact_scars(&self) -> u32 {
         let fc_bytes = match &self.state.fact_chain {
             Some(b) => b,
@@ -2156,10 +2510,13 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     }
 
     /// YPX-001 §1.5.1a — count of UNRESOLVED inherited scar sources across
-    /// the chain (distinct per link). These are NOT burn targets and NOT
-    /// register targets: they resolve automatically once the ORIGIN txid
-    /// is attested at Nabla (re-registered or burned) — the send pre-flight
-    /// sweep (`resolve_inherited_scars`) fetches and splices resolutions.
+    /// the chain (distinct per link). These are NOT register targets: they
+    /// clear only once an attached txid attestation shows the ORIGIN's
+    /// registration SETTLED (`fact::origin_settled_link`, YPX-001 §1.5.1b) —
+    /// an upstream REDEEMED/BURNED never clears them (KI#221, superseding
+    /// KI#180's "re-registered or burned"). The send pre-flight sweep
+    /// (`resolve_inherited_scars`) fetches and splices attestations; a holder
+    /// whose origin never settles burns the link (`list_scars`, §1.5.4).
     pub fn count_inherited_scars(&self) -> u32 {
         let fc_bytes = match &self.state.fact_chain {
             Some(b) => b,
@@ -2179,7 +2536,8 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     ///   - a classic scar (own transition unconfirmed), OR
     ///   - a link carrying unresolved INHERITED taint (§1.5.1a), even if its own
     ///     transition is Nabla-confirmed — the holder's escape hatch when the
-    ///     origin (a banned double-spender) will never resolve it. Burning
+    ///     origin (a banned double-spender) will never SETTLE (YPX-001
+    ///     §1.5.1b — only a settled REGISTERED origin clears it). Burning
     ///     destroys the tainted amount and un-sticks the wallet; the holder
     ///     takes the loss. Not a laundering path (the burn destroys the value).
     /// Already-burned and recall-resolved links are excluded (never re-burn —
@@ -2189,84 +2547,30 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
             Some(b) => b,
             None => return Vec::new(),
         };
-        let val: ciborium::Value = match ciborium::from_reader(fc_bytes.as_slice()) {
-            Ok(v) => v,
-            Err(_) => return Vec::new(),
-        };
-        let map = match val.as_map() {
-            Some(m) => m,
-            None => return Vec::new(),
-        };
-        let links = match map
+        // RULE 1 / KI#62 — decode into Core's `FactChain` and ask Core's
+        // `FactLink::inherited_unresolved()` (which clears an inherited origin
+        // ONLY via `fact::origin_settled_link`, under the link's own k-signed
+        // `is_dev_class` — YPX-001 §1.5.1b). This was a hand-rolled CBOR walk
+        // that re-derived the inherited clause from the attestation's STATUS
+        // (KI#180: REDEEMED/BURNED clear); that rule was REPLACED 2026-09-28
+        // (KI#221, ForkSettlement §3.1) and the walk could not see the origin
+        // record, the registration tick or the link's class needed to apply
+        // the new one. Same typed decode as `count_inherited_scars` above.
+        let chain: axiom_core_logic::types::FactChain =
+            match ciborium::from_reader(fc_bytes.as_slice()) {
+                Ok(c) => c,
+                Err(_) => return Vec::new(),
+            };
+        chain
+            .links
             .iter()
-            .find(|(k, _)| k.as_text() == Some("links"))
-            .and_then(|(_, v)| v.as_array())
-        {
-            Some(l) => l,
-            None => return Vec::new(),
-        };
-        let to_32 = |v: &ciborium::Value| -> Option<[u8; 32]> {
-            if let Some(b) = v.as_bytes() {
-                return b.as_slice().try_into().ok();
-            }
-            let arr = v.as_array()?;
-            let bytes: Vec<u8> = arr
-                .iter()
-                .filter_map(|e| e.as_integer().and_then(|i| u8::try_from(i).ok()))
-                .collect();
-            bytes.as_slice().try_into().ok()
-        };
-        let mut out = Vec::new();
-        for link in links {
-            let lmap = match link.as_map() {
-                Some(m) => m,
-                None => continue,
-            };
-            let absent_or_null = |key: &str| {
-                lmap.iter()
-                    .find(|(k, _)| k.as_text() == Some(key))
-                    .map(|(_, v)| v.is_null())
-                    .unwrap_or(true)
-            };
             // Never re-burn an already-burned or recall-resolved link.
-            if !absent_or_null("burn_proof") || !absent_or_null("recall_proof") {
-                continue;
-            }
-            // Count unresolved inherited taint: inherited_scar_txids entries with
-            // no matching inherited_scar_resolutions[].txid (mirrors Core's
-            // FactLink::inherited_unresolved).
-            let get = |key: &str| lmap.iter().find(|(k, _)| k.as_text() == Some(key)).map(|(_, v)| v);
-            let resolved_txids: Vec<[u8; 32]> = get("inherited_scar_resolutions")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter()
-                    .filter_map(|r| r.as_map())
-                    .filter_map(|rm| rm.iter().find(|(k, _)| k.as_text() == Some("txid")).map(|(_, v)| v))
-                    .filter_map(to_32)
-                    .collect())
-                .unwrap_or_default();
-            let inherited_unresolved = get("inherited_scar_txids")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter()
-                    .filter_map(to_32)
-                    .filter(|t| !resolved_txids.iter().any(|r| r == t))
-                    .count())
-                .unwrap_or(0);
-            let own_scarred = absent_or_null("nabla_confirmation");
-            if !own_scarred && inherited_unresolved == 0 {
-                // Fully clean (confirmed, no inherited taint) — not a burn target.
-                continue;
-            }
-            let tx_id = match get("tx_id").and_then(to_32) {
-                Some(t) => t,
-                None => continue,
-            };
-            let amount = get("amount")
-                .and_then(|v| v.as_integer())
-                .and_then(|i| u64::try_from(i).ok())
-                .unwrap_or(0);
-            out.push((tx_id, amount));
-        }
-        out
+            .filter(|l| l.burn_proof.is_none() && l.recall_proof.is_none())
+            // Classic scar (own transition unconfirmed) OR unresolved
+            // inherited taint on a confirmed link (the §1.5.4 escape hatch).
+            .filter(|l| l.nabla_confirmation.is_none() || l.inherited_unresolved() > 0)
+            .map(|l| (l.tx_id, l.amount))
+            .collect()
     }
 
     /// Cryptographic validator identities of the prior TX's witnesses,
@@ -2460,6 +2764,19 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     /// YPX-020: the hibernation deadline on the wallet's current state (tick
     /// stamp; 0 unless the last committed tx was a HAL re-anchor). Replayed in
     /// `current_state` on the next tx so §15 + the CL2 gate see the real value.
+    /// KI#232 — the anchored state a register of the wallet's CURRENT state
+    /// declares. Captured into a `PendingRegistration` when it is queued.
+    pub fn declared_anchor(&self) -> DeclaredAnchor {
+        DeclaredAnchor {
+            balance: self.balance(),
+            hibernation_until: self.hibernation_until(),
+            wall_clock_lock: self.wall_clock_lock(),
+            emission_claimed_epoch: self.emission_claimed_epoch(),
+            stake_floor_until: self.stake_floor_until(),
+            wallet_format: self.wallet_format(),
+        }
+    }
+
     pub fn hibernation_until(&self) -> u64 {
         self.state.hibernation_until
     }
@@ -2468,6 +2785,37 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     /// `epoch + HIBERNATION_WINDOW * TICK_INTERVAL_SECS` after a HAL re-anchor,
     /// `0` after any normal send (which clears a prior lock once the window has
     /// elapsed and the send succeeds).
+    /// §5.2.2c — the wall-clock lock on the current state (0 = unlocked).
+    pub fn wall_clock_lock(&self) -> u64 {
+        self.state.wall_clock_lock
+    }
+
+    /// §5.2.2c — set by the claim redeem from Core's produced state. Never cleared
+    /// by an action: a wall-clock lock is released by TIME alone.
+    /// §4.2a — the sixth anchored field.
+    pub fn emission_claimed_epoch(&self) -> u64 {
+        self.state.emission_claimed_epoch
+    }
+    pub fn set_emission_claimed_epoch(&mut self, v: u64) {
+        self.state.emission_claimed_epoch = v;
+    }
+    pub fn set_wall_clock_lock(&mut self, v: u64) {
+        self.state.wall_clock_lock = v;
+    }
+    /// ValidatorJoin §6b.13 — the stake floor on the current state (0 = none).
+    pub fn stake_floor_until(&self) -> u64 {
+        self.state.stake_floor_until
+    }
+    /// §6b.13 — set from Core's outputs after a transition that produced it
+    /// (only a floor-bearing `VbcRequest` changes it). Never lowered.
+    pub fn set_stake_floor_until(&mut self, v: u64) {
+        self.state.stake_floor_until = v;
+    }
+    /// §6b.13 — the wallet-format block of the current state.
+    pub fn wallet_format(&self) -> axiom_core_logic::types::WalletFormat {
+        self.state.wallet_format
+    }
+
     pub fn set_hibernation_until(&mut self, v: u64) {
         self.state.hibernation_until = v;
     }
@@ -2488,6 +2836,31 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
         self.prune_redeem_request_history();
     }
     pub fn needs_resync(&self) -> bool { self.state.needs_resync }
+    /// §10.0 one-shot arm/take of the fee-claim attestation (see field doc).
+    pub fn set_fob_claim_pending(&mut self, att: Option<axiom_core_logic::types::FobClaimAttestation>) {
+        self.state.fob_claim_pending = att;
+    }
+    pub fn take_fob_claim_pending(&mut self) -> Option<axiom_core_logic::types::FobClaimAttestation> {
+        self.state.fob_claim_pending.take()
+    }
+    /// §5.2.3 one-shot arm/take of the subsidy claim tier (see field doc).
+    pub fn set_stake_claim_pending(&mut self, tier: Option<u8>) {
+        self.state.stake_claim_pending = tier;
+    }
+    /// Read the pending subsidy tier WITHOUT consuming it.
+    ///
+    /// The native path uses [`take_stake_claim_pending`] because its register
+    /// runs behind `&mut Wallet`. The BROWSER builds its machine config behind
+    /// `&Wallet`, so it needs a read — the value is set explicitly per claim by
+    /// the wallet UI, and Core rejects a tier that disagrees with the claim
+    /// amount, so a stale read cannot silently mis-grant a pool.
+    pub fn stake_claim_pending(&self) -> Option<u8> {
+        self.state.stake_claim_pending
+    }
+
+    pub fn take_stake_claim_pending(&mut self) -> Option<u8> {
+        self.state.stake_claim_pending.take()
+    }
     pub fn set_needs_resync(&mut self, v: bool) { self.state.needs_resync = v; }
 
     /// All `RedeemRequestRow`s the wallet has minted for this cheque
@@ -2547,8 +2920,107 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
         });
     }
 
-    pub fn set_last_receipt(&mut self, v: Option<Vec<u8>>) { self.state.last_receipt = v; }
+    /// Sets the last k=3 VALIDATOR receipt AND syncs `ark_prev` to it — every
+    /// k=3 round (charge/redeem/heal/settlement) is a new offline-chain anchor,
+    /// so the offline pointer converges here (keeps `ark_prev` always-populated,
+    /// no fallback). Offline ops must use `set_ark_prev` (ark_prev only) so
+    /// `last_receipt` stays pure k=3.
+    // ── YP §26.17.6.5 B4 — the wallet's certificate directory ────────────
+    // `{dir}/certs/<reference hex>.cbor`: every certificate bundle this wallet
+    // has seen VERIFIED (historical walk to the roots, non-provisional) — the
+    // validators that witnessed its own links (from receipts) and the signers
+    // of the cheques it received. Presented with every send / heal / CL1 so
+    // Core can bind the chain's witnesses; Core never fetches, and a wallet
+    // that presents nothing relies on the validator's own store.
+    fn certs_dir(&self) -> String {
+        format!("{}/certs", self.dir)
+    }
+
+    /// Keep one certificate bundle if it verifies to the roots and is not a
+    /// candidate's provisional certificate. Returns true when newly stored.
+    pub fn store_certificate(&mut self, bundle: &axiom_core_logic::types::VBCProofBundle) -> SdkResult<bool> {
+        let vbc = &bundle.target_vbc;
+        if axiom_core_logic::validation::vbc_is_provisional(vbc.issued_at, vbc.expires_at) {
+            return Ok(false);
+        }
+        let reference = axiom_core_logic::vbc::vbc_reference_hash(vbc);
+        let dir = self.certs_dir();
+        let path = format!("{}/{}.cbor", dir, hex::encode(reference));
+        if self.storage.read(&path)?.is_some() {
+            return Ok(false); // kept already (verified once)
+        }
+        if axiom_core_logic::vbc::verify_vbc_bundle_historical(bundle, 0).is_err() {
+            return Ok(false);
+        }
+        let _ = self.storage.mkdir_p(&dir);
+        let mut buf = Vec::new();
+        ciborium::into_writer(bundle, &mut buf).map_err(|e| {
+            SdkError::from_code(ErrorCode::InternalError, format!("certificate encode: {e}"))
+        })?;
+        self.storage.write_atomic(&path, &buf)?;
+        Ok(true)
+    }
+
+    /// Keep every certificate a receipt's witnesses carry (`WitnessSig.vbc_bundle`).
+    pub fn absorb_receipt_certificates(&mut self, receipt_cbor: &[u8]) -> usize {
+        let receipt: axiom_core_logic::types::Receipt = match ciborium::from_reader(receipt_cbor) {
+            Ok(r) => r,
+            Err(_) => return 0,
+        };
+        let mut stored = 0;
+        for ws in &receipt.witness_sigs {
+            if let Some(bundle) = &ws.vbc_bundle {
+                if self.store_certificate(bundle).unwrap_or(false) {
+                    stored += 1;
+                }
+            }
+        }
+        stored
+    }
+
+    /// The stored certificates `chain`'s witnesses reference (missing ones are
+    /// simply absent — the validator completes from its store, Core refuses the rest).
+    pub fn certificates_for(
+        &self,
+        chain: &axiom_core_logic::types::FactChain,
+    ) -> Vec<axiom_core_logic::types::VBCProofBundle> {
+        let dir = self.certs_dir();
+        let mut out = Vec::new();
+        for reference in axiom_core_logic::fact::certificate_references(chain) {
+            let path = format!("{}/{}.cbor", dir, hex::encode(reference));
+            if let Ok(Some(bytes)) = self.storage.read(&path) {
+                if let Ok(bundle) =
+                    ciborium::from_reader::<axiom_core_logic::types::VBCProofBundle, _>(bytes.as_slice())
+                {
+                    out.push(bundle);
+                }
+            }
+        }
+        out
+    }
+
+    /// `certificates_for` over the wallet's stored chain.
+    pub fn certificates_for_current_chain(&self) -> Vec<axiom_core_logic::types::VBCProofBundle> {
+        match self
+            .state
+            .fact_chain
+            .as_deref()
+            .and_then(|b| ciborium::from_reader::<axiom_core_logic::types::FactChain, _>(b).ok())
+        {
+            Some(chain) => self.certificates_for(&chain),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn set_last_receipt(&mut self, v: Option<Vec<u8>>) {
+        self.state.ark_prev = v.clone();
+        self.state.last_receipt = v;
+    }
     pub fn last_receipt(&self) -> Option<&[u8]> { self.state.last_receipt.as_deref() }
+    /// Sets ONLY the offline (Ark k=0) chain-tip pointer — offline redeem/send
+    /// call this so `last_receipt` (pure k=3) is untouched.
+    pub fn set_ark_prev(&mut self, v: Option<Vec<u8>>) { self.state.ark_prev = v; }
+    pub fn ark_prev(&self) -> Option<&[u8]> { self.state.ark_prev.as_deref() }
 
     /// Set the fact chain, automatically preserving client-only fields
     /// (`nabla_confirmation`, `_registration_receipt`) on links whose
@@ -2622,23 +3094,8 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
         };
 
         // STRUCTURAL GATE — closes the uj-class silent-corruption hole
-        // (Tier 1, 2026-06-08). Decode-failure falls through (synthetic
-        // test fixtures); decode-success runs the no-Dilithium continuity
-        // check; structural break ⇒ KEEP prior chain + return Err.
-        if let Ok(chain) = ciborium::de::from_reader::<axiom_core_logic::types::FactChain, _>(
-            final_bytes.as_slice(),
-        ) {
-            if let Err(e) = axiom_core_logic::fact::check_fact_chain_continuity(&chain) {
-                return Err(SdkError::from_code(
-                    ErrorCode::FactChainCorrupted,
-                    format!(
-                        "set_fact_chain refused a structurally broken chain: {:?} \
-                         — wallet.fact_chain was NOT mutated, prior chain preserved",
-                        e,
-                    ),
-                ));
-            }
-        }
+        // (Tier 1, 2026-06-08). Structural break ⇒ KEEP prior chain + return Err.
+        fact_chain_structural_gate(&final_bytes)?;
 
         self.state.fact_chain = Some(final_bytes);
         self.diag_print_fact_chain(path);
@@ -2702,6 +3159,7 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
              (the uj-class silent-corruption antecedent). Caller passed inconsistent values."
         );
         self.state.fact_chain = fact_chain;
+        self.state.ark_prev = last_receipt.clone(); // §12: any k≥3 validator round syncs the offline anchor
         self.state.last_receipt = last_receipt;
         self.state.state_id = state_id;
         self.state.balance = balance;
@@ -2808,15 +3266,46 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
         // receipt first, then state_id + balance + seq so the
         // chain.tip == state_id invariant is satisfied at every
         // observable instant.
+        // YP §26.17.6.5 B4 — the witnesses of the link this receipt commits are
+        // the certificates the NEXT send must present: keep them now.
+        if let Some(ref receipt) = new_last_receipt {
+            let _ = self.absorb_receipt_certificates(receipt);
+        }
         self.state.fact_chain = new_fact_chain;
+        self.state.ark_prev = new_last_receipt.clone(); // §12: any k≥3 validator round syncs the offline anchor
         self.state.last_receipt = new_last_receipt;
         self.state.state_id = new_state_id;
         self.state.balance = new_balance;
         self.state.wallet_seq = new_wallet_seq;
+        // KI#256 — the ONE place a stored CLARA attestation dies. It is valid
+        // only while the tip IS its `healed_to_state_id` (the SDK attaches it
+        // only to the tx consuming that state — `send::clara_attestation_for_tx`).
+        // Any committed transition to another state (send, redeem, claim, burn)
+        // moves the wallet past it: drop it in this same commit, or a dead
+        // attestation keeps reading as "CLARA in flight" (`burn_scars`
+        // blocking_drift). The heal's own commit lands ON a new state before
+        // `register_clara` stores the fresh attestation, so that one survives
+        // until the consuming send. Undecodable bytes (pre-KI#256 wrapper) drop too.
+        self.drop_clara_attestation_unless_tip_is_healed_to();
+        // KI#257 (Fable review 2026-10-03, finding 6) — same rule for the garbage
+        // set: a CLARA heal consumes `garbage[0]` WITH the tip's receipt
+        // (`clara_heal_pre_state`), and Core Step 1b demands consumed == that
+        // receipt's produced state — so an entry that is not the committed tip
+        // can never be healed again. Drop it here (with the `poisoned_*` slots it
+        // carried), or every later heal fails `E_INVALID_STATE_ID` locally. An
+        // entry equal to the new tip is kept. The heal snapshots the set for its
+        // CLARA register BEFORE its own commit (`heal.rs`).
+        let tip = &self.state.state_id;
+        self.state.garbage_state_ids.retain(|g| g == tip);
+        if self.state.garbage_state_ids.is_empty() {
+            self.state.poisoned_balance = None;
+            self.state.poisoned_wallet_seq = None;
+        }
         // Trustless revert checkpoint (feedback_transactional_commit_not_done):
         // if this commit's receipt §15-ANCHORS the committed (balance, seq,
-        // hibernation) — a send/redeem happy-path commit, NOT the genesis
-        // deferred-balance commit — snapshot it as the last known-good anchored
+        // hibernation) — a send/redeem happy-path commit, and since KI#251 the
+        // claim's send too (it no longer binds a credited balance) — snapshot
+        // it as the last known-good anchored
         // state the wallet can always revert to. Partial / un-anchored commits
         // (state_hash==0 or mismatch) leave the prior checkpoint intact, so the
         // checkpoint is always a fully k-witnessed state.
@@ -2832,10 +3321,18 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
                 self.state.balance,
                 self.state.wallet_seq,
                 self.state.hibernation_until,
+                self.state.wall_clock_lock,
+                self.state.emission_claimed_epoch,
+                self.state.stake_floor_until,
+                &self.state.wallet_format,
             );
             (rcpt.state_hash == expected).then(|| AnchoredSnapshot {
                 balance: self.state.balance,
                 hibernation_until: self.state.hibernation_until,
+                wall_clock_lock: self.state.wall_clock_lock,
+                emission_claimed_epoch: self.state.emission_claimed_epoch,
+                stake_floor_until: self.state.stake_floor_until,
+                wallet_format: self.state.wallet_format,
                 receipt_cbor: rcpt_bytes.clone(),
             })
         });
@@ -2886,10 +3383,25 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
             Ok(r) => r,
             Err(_) => return false,
         };
+        // YP-SDK §4.6d (KI#172) — all-or-nothing: the chain must be brought back to the
+        // checkpoint's state FIRST; if it cannot, nothing is reverted.
+        let chain = match self.state.fact_chain.as_deref() {
+            None => None,
+            Some(bytes) => match fact_chain_cut_to_state(bytes, &rcpt.produced_state_id) {
+                Some(cut) => Some(cut),
+                None => return false,
+            },
+        };
+        self.state.fact_chain = chain;
         self.state.balance = snap.balance;
         self.state.hibernation_until = snap.hibernation_until;
+        self.state.wall_clock_lock = snap.wall_clock_lock;
+        self.state.emission_claimed_epoch = snap.emission_claimed_epoch;
+        self.state.stake_floor_until = snap.stake_floor_until;
+        self.state.wallet_format = snap.wallet_format;
         self.state.wallet_seq = rcpt.new_wallet_seq;
         self.state.state_id = rcpt.produced_state_id.to_vec();
+        self.state.ark_prev = Some(snap.receipt_cbor.clone()); // §12: any k≥3 validator round syncs the offline anchor
         self.state.last_receipt = Some(snap.receipt_cbor);
         // The wallet is back at a known-good anchored state; clear the resync flag
         // (the divergence is resolved by the revert, not by a Nabla pull).
@@ -2901,7 +3413,7 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     ///
     /// Assert that `receipt_cbor`'s `state_hash` ANCHORS the (balance, seq,
     /// hibernation_until) about to be committed — i.e. it equals
-    /// `compute_state_hash(pk, balance, seq, self.hibernation_until)`, the exact
+    /// `compute_state_hash(pk, balance, seq, self.hibernation_until, 0, 0)`, the exact
     /// value Core's §15 `verify_state_anchored` recomputes on the wallet's NEXT
     /// send. Call this AFTER setting the final hibernation and BEFORE
     /// `commit_protocol_transition` on the send/redeem paths — the paths where
@@ -2912,11 +3424,11 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     /// un-anchorable divergence no heal can fix (next send → StateNotAnchored,
     /// scars=0).
     ///
-    /// NOT for the genesis-fund path: genesis commits a deferred-balance state
-    /// (balance credited at the genesis self-redeem, not the fund), so its
-    /// receipt legitimately does not anchor the committed balance=0 — calling
-    /// this there is a false positive. Only `state_hash != [0;32]` is checked
-    /// ([0;32] = no §15 anchor claimed: partial / provisional receipts).
+    /// Also on the genesis / stake CLAIM's send commit (`send.rs::
+    /// commit_claim_send`, KI#251): the claim's send leaves the balance
+    /// UNCHANGED (YP §17.11.2 step 3), so its receipt anchors the committed 0.
+    /// Only `state_hash != [0;32]` is checked ([0;32] = no §15 anchor claimed:
+    /// partial / provisional receipts).
     pub fn assert_receipt_anchors_state(
         &self,
         receipt_cbor: &[u8],
@@ -2937,6 +3449,10 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
             balance,
             wallet_seq,
             self.state.hibernation_until,
+            self.state.wall_clock_lock,
+            self.state.emission_claimed_epoch,
+            self.state.stake_floor_until,
+            &self.state.wallet_format,
         );
         if rcpt.state_hash != expected {
             return Err(SdkError::from_code(
@@ -2944,11 +3460,15 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
                 format!(
                     "anchor guard refused commit (YPX-020): receipt.state_hash ({}…) does \
                      not anchor the state being committed (balance={}, seq={}, \
-                     hibernation={}; expected {}…). The receipt was built for a different \
-                     (balance, seq, hibernation) — set hibernation_until BEFORE commit and \
-                     use Core's state_hash. No wallet fields mutated.",
+                     hibernation={}, wall_clock_lock={}, emission_claimed_epoch={}, stake_floor_until={}; expected {}…). The receipt was \
+                     built for a different (balance, seq, hibernation, wall_clock_lock, emission_claimed_epoch, stake_floor_until) — \
+                     set BOTH locks BEFORE commit and use Core's state_hash. \
+                     No wallet fields mutated.",
                     hex::encode(&rcpt.state_hash[..8]),
                     balance, wallet_seq, self.state.hibernation_until,
+                    self.state.wall_clock_lock,
+                    self.state.emission_claimed_epoch,
+                    self.state.stake_floor_until,
                     hex::encode(&expected[..8]),
                 ),
             ));
@@ -2992,9 +3512,13 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
             let verify_result = match decoded {
                 Ok(ref fc) => {
                     let n = fc.links.len();
-                    match axiom_core_logic::fact::verify_fact_chain(fc) {
-                        Ok(s) => std::format!("OK links={} scars={}", n, s),
-                        Err(e) => std::format!("verify FAIL links={}: {:?}", n, e),
+                    // Structural only: the SDK holds no certificate set to
+                    // bind witnesses against (YP §26.17.6.5 B2 is Core's job at
+                    // the next protocol op), so the full verifier would report
+                    // every chain as uncertified here and say nothing useful.
+                    match axiom_core_logic::fact::check_fact_chain_continuity(fc) {
+                        Ok(()) => std::format!("continuity OK links={}", n),
+                        Err(e) => std::format!("continuity FAIL links={}: {:?}", n, e),
                     }
                 }
                 Err(ref e) => std::format!("decode: {}", e),
@@ -3107,6 +3631,25 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     /// Find a fact-chain link by tx_id (raw bytes). Returns the index
     /// or `None` if no match. CBOR-native — handles both `Bytes` and
     /// `Array<u8>` tx_id encodings.
+    /// ⚠ FIRST MATCH — and a txid does NOT identify a link (YPX-001 §1.2.1: a
+    /// txid identifies a TRANSACTION, and a self-send writes TWO links under
+    /// one). So on a self-send this returns the SEND leg even when the caller
+    /// wants the scarred self-redeem leg.
+    ///
+    /// That exact shape has been a live defect THREE times in one week —
+    /// KI#183 (burn annotation), KI#188 (confirmation splice), KI#189 (recall
+    /// annotation) — and Core's answer is
+    /// `axiom_core_logic::fact::unresolved_target_index`: first UNRESOLVED,
+    /// falling back to first. This helper is deliberately NOT that, because it
+    /// answers a different question ("where is this txid at all") and has no
+    /// production caller today — only the Python binding and one test, whose
+    /// three fixture links carry three DISTINCT txids and therefore cannot
+    /// observe this at all.
+    ///
+    /// **If you are about to use this to decide WHICH link to act on, don't.**
+    /// Scan for the unresolved one, mirroring Core. Per RULE 5 an SDK mirror is
+    /// convenience and Core remains the authority — but a convenience that
+    /// silently names the wrong link is how all three defects above presented.
     pub fn find_fact_link_by_txid(&self, tx_id: &[u8]) -> Option<usize> {
         let bytes = self.state.fact_chain.as_deref()?;
         let chain: ciborium::Value = ciborium::from_reader(bytes).ok()?;
@@ -3261,6 +3804,7 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
                 alloc::format!("last_receipt CBOR encode: {}", e),
             )
         })?;
+        self.state.ark_prev = Some(new_bytes.clone()); // §12: any k≥3 validator round syncs the offline anchor
         self.state.last_receipt = Some(new_bytes);
         Ok(())
     }
@@ -3268,9 +3812,39 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     pub fn set_clara_attestation(&mut self, v: Option<Vec<u8>>) { self.state.clara_attestation = v; }
     pub fn clara_attestation(&self) -> Option<&[u8]> { self.state.clara_attestation.as_deref() }
 
+    /// KI#256 — clear the stored CLARA attestation unless it decodes as a typed
+    /// `ClaraAttestation` whose `healed_to_state_id` is the CURRENT tip. Called
+    /// by `commit_protocol_transition` after the tip moves (see there).
+    fn drop_clara_attestation_unless_tip_is_healed_to(&mut self) {
+        let keep = self.state.clara_attestation.as_deref().is_some_and(|b| {
+            ciborium::de::from_reader::<axiom_core_logic::types::ClaraAttestation, _>(b)
+                .is_ok_and(|att| att.healed_to_state_id.as_slice() == self.state.state_id.as_slice())
+        });
+        if !keep {
+            self.state.clara_attestation = None;
+        }
+    }
+
     pub fn set_nabla_hint(&mut self, v: Option<Vec<u8>>) { self.state.nabla_hint = v; }
     pub fn nabla_hint(&self) -> Option<&[u8]> { self.state.nabla_hint.as_deref() }
     pub fn set_last_oods_attestation(&mut self, v: Option<Vec<u8>>) { self.state.last_oods_attestation = v; }
+    /// Fork Settlement W7e — record a register ack's `provenance` (`None` =
+    /// the ack carried none). The ONE writer of `provenance_held`: `Held`
+    /// records the held receives, `Ok` clears them, `Wait` leaves them
+    /// (not judgeable is not a release). Records only — never burns.
+    pub fn record_nabla_provenance(&mut self, p: Option<crate::types::NablaProvenance>) {
+        use crate::types::NablaProvenance as P;
+        match &p {
+            Some(P::Held(v)) => self.state.provenance_held = Some(v.clone()),
+            Some(P::Ok) => self.state.provenance_held = None,
+            Some(P::Wait) | None => {}
+        }
+        self.state.last_ack_provenance = p;
+    }
+    /// The held receives recorded by [`Self::record_nabla_provenance`].
+    pub fn provenance_held(&self) -> Option<&[[u8; 32]]> { self.state.provenance_held.as_deref() }
+    /// The most recent register ack's provenance (transient).
+    pub fn last_ack_provenance(&self) -> Option<&crate::types::NablaProvenance> { self.state.last_ack_provenance.as_ref() }
     pub fn last_oods_attestation(&self) -> Option<&[u8]> { self.state.last_oods_attestation.as_deref() }
     /// YPX-021 §6 OODS-tardis writer-reach reference (informational display value).
     pub fn set_last_tardis_depth(&mut self, v: u32) { self.state.last_tardis_depth = v; }
@@ -3352,6 +3926,28 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     /// Look up a pending entry by txid (read-only). Used by
     /// `complete_registration(txid)` to fetch the (old_state, new_state,
     /// witness_sigs) tuple needed to retry.
+    /// ForkSettlement wave 2a — record the leg of the transition that produced
+    /// `new_state_id` (the wallet's new tip). Call right after
+    /// `commit_protocol_transition`, BEFORE the save that follows it, so the
+    /// leg is durable exactly when the state is.
+    pub fn set_tip_leg(
+        &mut self,
+        new_state_id: &[u8],
+        preimage: axiom_core_logic::nabla_wire::LegPreimage,
+    ) {
+        self.state.tip_leg = Some(TipLeg { new_state_id: new_state_id.to_vec(), preimage });
+    }
+
+    /// The recorded leg of the transition that produced `new_state_id`, if the
+    /// recorded tip IS that transition (never a stale neighbour's).
+    pub fn tip_leg_for(&self, new_state_id: &[u8]) -> Option<&axiom_core_logic::nabla_wire::LegPreimage> {
+        self.state
+            .tip_leg
+            .as_ref()
+            .filter(|t| t.new_state_id == new_state_id)
+            .map(|t| &t.preimage)
+    }
+
     pub fn find_pending_registration(&self, txid: &[u8]) -> Option<&PendingRegistration> {
         self.state.pending_registrations.iter().find(|e| e.txid == txid)
     }
@@ -3373,12 +3969,54 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     /// ledgers advanced past the wallet's last-saved state. Caller is
     /// responsible for `wallet.save()` afterward — this is in-memory
     /// only.
+    /// Record that this validator's LEDGER is ahead of / diverged from ours.
+    ///
+    /// ⚠ **THIS IS NOT "UNREACHABLE", AND IT IS NOT MERELY AN EXCLUSION LIST.**
+    /// (design ruling, 2026-08-19: "validator reachable is a local state. It is not a
+    /// poisoned state." Normative: YP-SDK §5.1/§6.5.)
+    ///
+    /// It is set only when the validator **ANSWERED** and its reply proves its
+    /// ledger advanced past ours (`E_STATE_ID_CONSUMED` / S-ABR lookup miss),
+    /// and it is an **INPUT TO CLARA TX_HEAL** — it names the ledgers a heal
+    /// must reconcile (`sdk/client/src/send.rs`).
+    ///
+    /// So adding a validator here because a CONNECTION failed does not merely
+    /// over-exclude it: it instructs the recovery pipeline to reconcile a ledger
+    /// that never diverged, firing heals against a healthy validator over a
+    /// transient blip, and can manufacture the garbage state the wallet is
+    /// trying to escape. Reachability is a LOCAL, transient, routing-only
+    /// concern and belongs to the client in its own structure — see KI#98.
     pub fn add_poisoned_committer(&mut self, validator_id: &[u8; 32]) {
         if !self.state.poisoned_committers.iter().any(|id| id == validator_id) {
             self.state.poisoned_committers.push(*validator_id);
         }
     }
 
+    /// THE CLIENT'S LEVER for validator policy — the SDK never populates this
+    /// itself, only reads it (YP-SDK §5.1/§6.5; design decision 2026-08-19).
+    ///
+    /// Use it to exclude validators that are OPERATIONALLY unusable: unreachable
+    /// over the carriers this app speaks, too slow, out of policy. The SDK
+    /// deliberately will not infer that for you — "unreachable" is
+    /// carrier-specific (down over TOT can be fine over email), so judging it
+    /// needs carrier topology and failover policy the app owns.
+    ///
+    /// ⚠ THIS IS FOR PROTOCOL EVIDENCE, NOT REACHABILITY. It shares meaning with
+    /// `poisoned_committers`: "this validator's LEDGER diverges from mine",
+    /// which is an INPUT TO CLARA TX_HEAL. A validator you simply could not
+    /// reach has no divergence — filing it here tells the recovery pipeline to
+    /// reconcile a ledger that never diverged. Keep an operational
+    /// unreachable-list in your OWN local structure and apply it by controlling
+    /// the candidate set you hand the SDK (design ruling, 2026-08-19: "validator
+    /// reachable is a local state. It is not a poisoned state").
+    ///
+    /// Own the DECAY too: a validator down five minutes ago may be up now, so a
+    /// permanent exclusion is usually wrong. Prefer cooldown-and-return, the
+    /// shape `sdk/client/src/nabla_picker.rs` uses for Nabla nodes.
+    ///
+    /// Left unused for reachability, a down validator is re-selected every round
+    /// — observed 2026-08-19: the same wallet picked the same dead validator
+    /// twice, 35 minutes apart (KnownIssues KI#98).
     pub fn set_reactive_blacklist(&mut self, v: Vec<[u8; 32]>) { self.state.reactive_blacklist = v; }
     pub fn reactive_blacklist(&self) -> &[[u8; 32]] { &self.state.reactive_blacklist }
 
@@ -3549,8 +4187,8 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
 
     /// Return the Standard-tier wallet address (YPX-007 wallet_id).
     pub fn address(&self) -> SdkResult<String> {
-        let salt_hash = blake3::hash(&self.state.public_key);
-        let salt = &hex::encode(salt_hash.as_bytes())[..2];
+        let salt_owned = axiom_core_logic::wallet_id::default_salt(&self.state.public_key);
+        let salt = salt_owned.as_str();
         let pk_array: &[u8; 32] = self.state.public_key.as_slice().try_into()
             .map_err(|_| SdkError::fatal(ErrorCode::InternalError, "pk not 32 bytes"))?;
         // Tier-specific wallet_id (§10.5): the Ark member (k=0) returns its k=0
@@ -3579,8 +4217,8 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     /// (7 BLAKE3 calls), so callers can call this on demand rather than
     /// caching.
     pub fn all_addresses(&self) -> SdkResult<Vec<(String, u8, u8, &'static str)>> {
-        let salt_hash = blake3::hash(&self.state.public_key);
-        let salt = &hex::encode(salt_hash.as_bytes())[..2];
+        let salt_owned = axiom_core_logic::wallet_id::default_salt(&self.state.public_key);
+        let salt = salt_owned.as_str();
         let pk_array: &[u8; 32] = self.state.public_key.as_slice().try_into()
             .map_err(|_| SdkError::fatal(ErrorCode::InternalError, "pk not 32 bytes"))?;
         axiom_core_logic::wallet_id::generate_all_wallet_ids_with_identity_key(
@@ -3712,8 +4350,8 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
     }
 
     /// Return the stored auth_hash (the Ed25519 verify-key derived
-    /// from the wallet_key at create time, YP §39.3). Validators
-    /// check `owner_proof` against this on every TX. Public — fine
+    /// from the wallet_key at create time, YP §39.3). Local wallet_key
+    /// check only — no validator reads it (KI#108). Public — fine
     /// to expose to UIs.
     pub fn auth_hash(&self) -> &[u8] {
         &self.state.auth_hash
@@ -3743,9 +4381,10 @@ impl<S: Storage, P: Platform> Wallet<S, P> {
         diff == 0
     }
 
-    /// Re-derive the auth signing key from a wallet_key. Used at sign
-    /// time to produce `owner_proof`. Caller is responsible for
-    /// zeroising the returned key when done.
+    /// Re-derive the auth signing key from a wallet_key. It once signed
+    /// `owner_proof`, deleted 2026-09-25 (KI#108); no in-tree caller signs
+    /// with it today. Caller is responsible for zeroising the returned key
+    /// when done.
     ///
     /// Returns `None` if the wallet_key doesn't match — caller should
     /// surface a "wrong password" error rather than producing a bad
@@ -4106,9 +4745,73 @@ fn merge_fact_chain_client_fields(
 /// (legacy JSON-via-CBOR shape), or `Text` (hex-string fallback). The
 /// older JSON-Value version (`extract_link_tx_id`) was removed
 /// 2026-05-21 — pre-CBOR-migration leftover, no callers.
+/// YP-SDK §4.6d — the stored FACT chain with every trailing link dropped whose
+/// `new_state_id` is not `state`, edited as CBOR so client-only link fields survive.
+/// `None` when no remaining link (nor the compressed checkpoint) ends at `state`.
+fn fact_chain_cut_to_state(bytes: &[u8], state: &[u8; 32]) -> Option<Vec<u8>> {
+    let mut chain: ciborium::Value = ciborium::from_reader(bytes).ok()?;
+    let map = chain.as_map_mut()?;
+    let mut at_state = false;
+    if let Some((_, links)) = map.iter_mut().find(|(k, _)| k.as_text() == Some("links")) {
+        let links = links.as_array_mut()?;
+        while let Some(last) = links.last() {
+            if cbor_map_bytes(last, "new_state_id").as_deref() == Some(&state[..]) {
+                at_state = true;
+                break;
+            }
+            links.pop();
+        }
+    }
+    if !at_state {
+        let checkpoint = map.iter().find(|(k, _)| k.as_text() == Some("checkpoint"))?;
+        at_state = cbor_map_bytes(&checkpoint.1, "final_state_id").as_deref() == Some(&state[..]);
+    }
+    if !at_state {
+        return None;
+    }
+    let mut out = Vec::new();
+    ciborium::into_writer(&chain, &mut out).ok()?;
+    Some(out)
+}
+
 fn extract_cbor_link_tx_id(link: &ciborium::Value) -> Option<Vec<u8>> {
-    let map = link.as_map()?;
-    let (_, tid) = map.iter().find(|(k, _)| k.as_text() == Some("tx_id"))?;
+    cbor_map_bytes(link, "tx_id")
+}
+
+/// A byte field of a CBOR map, in any of the encodings a stored chain carries.
+/// The STRUCTURAL GATE every chain write passes (Tier 1, 2026-06-08 — the
+/// uj-class silent-corruption hole): decode-failure falls through (synthetic
+/// test fixtures); decode-success runs Core's no-Dilithium
+/// `fact::check_fact_chain_continuity`; a structural break is an error. ONE
+/// definition, shared by `Wallet::set_fact_chain` and the WASM-side
+/// inherited-sweep splice (`crate::inherited_sweep::splice_inherited_resolution`,
+/// which has no `Wallet`) — RULE 1.
+pub(crate) fn fact_chain_structural_gate(bytes: &[u8]) -> SdkResult<()> {
+    if let Ok(chain) = ciborium::de::from_reader::<axiom_core_logic::types::FactChain, _>(bytes) {
+        if let Err(e) = axiom_core_logic::fact::check_fact_chain_continuity(&chain) {
+            return Err(SdkError::from_code(
+                ErrorCode::FactChainCorrupted,
+                format!(
+                    "set_fact_chain refused a structurally broken chain: {:?} \
+                     — wallet.fact_chain was NOT mutated, prior chain preserved",
+                    e,
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cbor_map_bytes(v: &ciborium::Value, key: &str) -> Option<Vec<u8>> {
+    let map = v.as_map()?;
+    let (_, tid) = map.iter().find(|(k, _)| k.as_text() == Some(key))?;
+    cbor_value_bytes(tid)
+}
+
+/// A byte VALUE in any of the encodings a stored chain carries (CBOR bytes, an
+/// array of small integers, or hex text) — the one decoder `cbor_map_bytes` and
+/// the inherited-sweep splice (`crate::inherited_sweep`) share.
+pub(crate) fn cbor_value_bytes(tid: &ciborium::Value) -> Option<Vec<u8>> {
     if let Some(b) = tid.as_bytes() {
         return Some(b.to_vec());
     }
@@ -4311,6 +5014,51 @@ mod tests {
         assert_ne!(wallet.state.state_id, vec![0u8; 32]);
         assert_eq!(wallet.state.state_id.len(), 32);
         wallet.close().unwrap();
+    }
+
+    // ── RULE 3: prove diagnose() actually REPORTS the interrupted round ──
+    //
+    // The reporting exists so a developer never has to rediscover the ~24h
+    // self-lockout (design decision 2026-08-24). Code that READS as reporting and never
+    // fires is a ghost, and the whole point is that an app can trust
+    // diagnose() alone — so the claim has to be executable, not just written.
+    //
+    // Mutation-checked: delete either read in diagnose() and the matching
+    // assert below goes red.
+    #[test]
+    fn diagnose_reports_interrupted_rounds_first() {
+        let storage = MemStorage::new();
+        let w = Wallet::create("d", "d@axiom", "k", "/w", storage, TestPlatform).unwrap();
+
+        // healthy wallet says nothing about interrupted rounds
+        let clean = w.diagnose().unwrap();
+        assert!(!clean.iter().any(|a| a.call == "redeem" || a.call == "resume_send"),
+                "a wallet with no interrupted round must not be told to recover one");
+
+        // an interrupted REDEEM must be reported, naming the blocking cheque
+        let cid = "abc123:d@axiom/5a";
+        w.storage.write_atomic(&w.pending_redeem_marker_path(), cid.as_bytes()).unwrap();
+        let acts = w.diagnose().unwrap();
+        let redeem = acts.iter().find(|a| a.call == "redeem")
+            .expect("an outstanding pending_redeem marker MUST surface in diagnose() — \
+                    without it the app cannot know WHICH cheque unblocks the wallet");
+        assert_eq!(redeem.detail, cid,
+                   "diagnose() must name the blocking cheque; a retry of any OTHER \
+                    cheque is refused, so an unnamed action is unactionable");
+        assert_eq!(acts[0].call, "redeem",
+                   "the interrupted round BLOCKS every other op, so it must be \
+                    prioritized ahead of heal/burn/register advice");
+        assert!(redeem.reason.contains("discard_pending_redeem"),
+                "the reason must name the escape hatch — a guard with no advertised \
+                 exit is how a client-side lockout becomes terminal");
+
+        // an interrupted SEND round is reported too
+        w.storage.write_atomic(&w.pending_round_path(), b"\x00cbor").unwrap();
+        let acts = w.diagnose().unwrap();
+        assert!(acts.iter().any(|a| a.call == "resume_send"),
+                "a persisted send round MUST surface — it may already have COMMITTED, \
+                 and a fresh send from the same state would be a same-seq divergence");
+        w.close().unwrap();
     }
 
     #[test]
@@ -4936,9 +5684,10 @@ mod tests {
         amount: u64,
     ) -> Vec<u8> {
         use ciborium::Value;
-        let mut txid = [0u8; 32];
-        let parsed = hex::decode(txid_hex).unwrap();
-        txid[..parsed.len()].copy_from_slice(&parsed);
+        // KI#241 F-2: `txid_hex` is a TAG — the cheque's txid is the one its
+        // carried `send_origin` reproduces (recv refuses any other).
+        let tag = hex::decode(txid_hex).unwrap();
+        let (origin, txid) = crate::recv::test_send_origin(&tag, receiver_wallet_id, amount, 0);
         let mut vid = [0u8; 32];
         let v = hex::decode(validator_id_hex).unwrap();
         vid[..v.len()].copy_from_slice(&v);
@@ -4951,8 +5700,12 @@ mod tests {
             (Value::Text("amount".into()), Value::Integer(amount.into())),
             (Value::Text("reference".into()), Value::Text(String::new())),
             (Value::Text("created_at".into()), Value::Integer(0u64.into())),
+            (Value::Text("epoch".into()), Value::Integer(0u64.into())),
         ]);
-        let envelope = Value::Map(vec![(Value::Text("cheque".into()), inner)]);
+        let envelope = Value::Map(vec![
+            (Value::Text("cheque".into()), inner),
+            (Value::Text("send_origin".into()), crate::recv::test_origin_value(&origin)),
+        ]);
         let mut buf = Vec::new();
         ciborium::into_writer(&envelope, &mut buf).unwrap();
         buf
@@ -5007,7 +5760,8 @@ mod tests {
 
         assert_eq!(pending.amount, 1234);
         assert_eq!(pending.sender, "bob@axiom");
-        assert!(pending.cheque_id.starts_with("aabb"));
+        let (_, want_txid) = crate::recv::test_send_origin(&[0xAA, 0xBB], &my_addr, 1234, 0);
+        assert!(pending.cheque_id.starts_with(&hex::encode(want_txid)), "keyed by the origin-bound txid");
         // First-of-k → not ready yet.
         assert!(!pending.ready);
 
@@ -5499,11 +6253,67 @@ mod tests {
             old_state_id: vec![0xAA; 32],
             new_state_id: vec![0xBB; 32],
             witness_sigs_cbor: vec![0x80], // empty CBOR array — fine for the test
+            receipt_cbor: None,
+            tx_amount: None,
             is_genesis_claim: false,
             created_at,
             attempts: 0,
             last_attempt_at: 0,
+            preimage: axiom_core_logic::nabla_wire::LegPreimage::Redeem { redeem: axiom_core_logic::types::RedeemPreimage {
+                cheque_txid: [txid_byte; 32], receiver_pk: [0x11; 32], new_balance: 0,
+                new_state_id: [0xBB; 32], consumed_state_id: [0xAA; 32],
+            }, cheque: axiom_core_logic::types::OriginRecord { preimage: axiom_core_logic::types::WitnessPreimage { consumed_state_id: [0; 32], client_pk: [0x22; 32], wallet_seq: 1, receiver_wallet_id: Default::default(), amount: 0, nonce: 0 }, epoch: 0, kind: axiom_core_logic::types::LegKind::Send } /* KI#241 F-2: fixture origin, never verified here */ },
+            declared: DeclaredAnchor { balance: 7, hibernation_until: 0, wall_clock_lock: 0, emission_claimed_epoch: 0, stake_floor_until: 0, wallet_format: axiom_core_logic::types::WalletFormat::CURRENT },
         }
+    }
+
+    fn sample_send_leg() -> axiom_core_logic::nabla_wire::LegPreimage {
+        axiom_core_logic::nabla_wire::LegPreimage::Send(axiom_core_logic::types::WitnessPreimage {
+            consumed_state_id: [0xAA; 32],
+            client_pk: [0x11; 32],
+            wallet_seq: 3,
+            receiver_wallet_id: "bob@axiom.internal/0123456789".into(),
+            amount: 1_000,
+            nonce: 42,
+        })
+    }
+
+    /// ForkSettlement wave 2a — the pending entry is the ONLY place a retry can
+    /// rebuild its leg from, so it must round-trip through the wallet's CBOR,
+    /// and a pre-wave-2a entry (no `preimage`) must fail to decode (§13: no
+    /// default — a retry without its leg can never pass Nabla's door 5b′).
+    #[test]
+    fn pending_registration_carries_its_leg_and_refuses_a_legless_entry() {
+        let mut pr = sample_pending(0x07, 5);
+        pr.preimage = sample_send_leg();
+        let mut buf = Vec::new();
+        ciborium::into_writer(&pr, &mut buf).unwrap();
+        let back: PendingRegistration = ciborium::from_reader(&buf[..]).unwrap();
+        assert_eq!(back.preimage, sample_send_leg());
+
+        // The prior shape: the same map without the `preimage` key.
+        let mut v: ciborium::Value = ciborium::from_reader(&buf[..]).unwrap();
+        if let ciborium::Value::Map(m) = &mut v {
+            m.retain(|(k, _)| k.as_text() != Some("preimage"));
+        } else {
+            panic!("PendingRegistration encodes as a map");
+        }
+        let mut legless = Vec::new();
+        ciborium::into_writer(&v, &mut legless).unwrap();
+        assert!(ciborium::from_reader::<PendingRegistration, _>(&legless[..]).is_err(),
+            "a pending entry without its leg must not decode");
+    }
+
+    /// `tip_leg_for` answers ONLY for the transition it was recorded for —
+    /// a stale tip leg is never attached to a different state.
+    #[test]
+    fn tip_leg_is_keyed_by_the_produced_state() {
+        let storage = SharedMemStorage::new();
+        let mut w = Wallet::create("t", "alice@axiom", "key", "/w", storage, TestPlatform).unwrap();
+        assert!(w.tip_leg_for(&[0xBB; 32]).is_none());
+        w.set_tip_leg(&[0xBB; 32], sample_send_leg());
+        assert_eq!(w.tip_leg_for(&[0xBB; 32]), Some(&sample_send_leg()));
+        assert!(w.tip_leg_for(&[0xCC; 32]).is_none(), "a different state gets no leg");
     }
 
     #[test]
@@ -5513,10 +6323,14 @@ mod tests {
             old_state_id: vec![0xFE; 32],
             new_state_id: vec![0xED; 32],
             witness_sigs_cbor: vec![0x83, 0x01, 0x02, 0x03],
+            receipt_cbor: None,
+            tx_amount: None,
             is_genesis_claim: true,
             created_at: 1_700_000_000,
             attempts: 2,
             last_attempt_at: 1_700_000_001,
+            preimage: sample_send_leg(),
+            declared: DeclaredAnchor { balance: 7, hibernation_until: 0, wall_clock_lock: 0, emission_claimed_epoch: 0, stake_floor_until: 0, wallet_format: axiom_core_logic::types::WalletFormat::CURRENT },
         };
 
         let mut buf = Vec::new();
@@ -5883,14 +6697,15 @@ mod tests {
                     tick: 0,
                     witnesses: Vec::new(),
                     nabla_confirmation: None,
-                    receiver_contact: None,
                     burn_proof: None,
                     burn_target_tx_id: None,
                     sender_anchor: None,
                     is_dev_class: *dev,
                     recall_proof: None,
+                    out_of_order_confirmation: None,
                     inherited_scar_txids: Vec::new(),
                     inherited_scar_resolutions: Vec::new(),
+                    receiver_witness: None,
                 })
                 .collect(),
         };
@@ -5955,14 +6770,15 @@ mod tests {
                     tick: 0,
                     witnesses: Vec::new(),
                     nabla_confirmation: None,
-                    receiver_contact: None,
                     burn_proof: None,
                     burn_target_tx_id: None,
                     sender_anchor: None,
                     is_dev_class: false,
                     recall_proof,
+                    out_of_order_confirmation: None,
                     inherited_scar_txids: Vec::new(),
                     inherited_scar_resolutions: Vec::new(),
+                    receiver_witness: None,
                 }],
             };
             let mut buf = Vec::new();
@@ -6001,12 +6817,48 @@ mod tests {
     // YPX-001 §1.5.4 (2026-07-17): a Nabla-CONFIRMED link that carries
     // unresolved INHERITED taint must be OFFERED as a burn target — the
     // holder's escape hatch when the origin (a banned double-spender) never
-    // resolves. Once the inherited txid gains a resolution attestation, it is
-    // clean and no longer offered. Fails without the inherited-taint clause in
+    // settles. Once the inherited txid gains an attestation showing its origin
+    // SETTLED (YPX-001 §1.5.1b, `fact::origin_settled_link`), it is clean and
+    // no longer offered. Fails without the inherited-taint clause in
     // list_scars (a confirmed link would be filtered out as "resolved").
+    // KI#221 (2026-09-28): REDEEMED / BURNED no longer clear — the pre-wave-2c
+    // form of this test asserted REDEEMED clears (KI#180); flipped.
     #[test]
     fn confirmed_but_inherited_tainted_link_is_offered_for_burn() {
-        use axiom_core_logic::types::{FactChain, FactLink, NablaConfirmation, NablaTxidAttestation};
+        use axiom_core_logic::types::{
+            FactChain, FactLink, LegKind, NablaConfirmation, NablaTxidAttestation, OriginRecord,
+            WitnessPreimage,
+        };
+        // The origin leg, built the way core fact::tests::origin_leg builds it:
+        // a registered SEND leg whose preimage RECOMPUTES to the inherited txid
+        // (no hand-picked txid — the binding is by recomputation).
+        let preimage = WitnessPreimage {
+            consumed_state_id: [0x31; 32],
+            client_pk: [0xA1; 32],
+            wallet_seq: 7,
+            receiver_wallet_id: "receiver@test.com#42".into(),
+            amount: 1000,
+            nonce: 99,
+        };
+        let epoch = 500u64;
+        let origin_txid = preimage.txid(epoch);
+        // The link below is REAL-class (`is_dev_class: false`), so the real
+        // settle floor applies (the register, never a literal).
+        let floor = axiom_core_logic::validation::SCAR_SETTLE_TICKS.to_secs();
+        let reg = 1_000u64;
+        let settled = |nabla_tick: u64| NablaTxidAttestation {
+            txid: origin_txid,
+            status: "NOT_REDEEMED".into(),
+            nabla_tick,
+            origin: Some(OriginRecord { preimage: preimage.clone(), epoch, kind: LegKind::Send }),
+            sender_registered_at_tick: reg,
+            // R53 (W7a): the vouching node was OODS-healthy — a genuine vouch.
+            oods_size: 10,
+            oods_healthy: true,
+            // §9p: a vouching node signs Vouched with its origin.
+            origin_status: axiom_core_logic::types::OriginVouchStatus::Vouched,
+            ..Default::default()
+        };
         let storage = MemStorage::new();
         let mut wallet =
             Wallet::create("u", "u@x", "k", "/w", storage, TestPlatform).unwrap();
@@ -6031,14 +6883,15 @@ mod tests {
                         synced_to_tick: 1,
                         ..Default::default()
                     }),
-                    receiver_contact: None,
                     burn_proof: None,
                     burn_target_tx_id: None,
                     sender_anchor: None,
                     is_dev_class: false,
                     recall_proof: None,
-                    inherited_scar_txids: alloc::vec![[0x9E; 32]], // origin txid
+                    out_of_order_confirmation: None,
+                    inherited_scar_txids: alloc::vec![origin_txid],
                     inherited_scar_resolutions: resolutions,
+                    receiver_witness: None,
                 }],
             };
             let mut buf = Vec::new();
@@ -6053,12 +6906,49 @@ mod tests {
             "a confirmed-but-inherited-tainted link MUST be offered as a burn target",
         );
 
-        // Inherited txid now resolved → clean, not offered.
-        let resolved = NablaTxidAttestation { txid: [0x9E; 32], ..Default::default() };
-        wallet.set_fact_chain(Some(mk_chain(alloc::vec![resolved]))).expect("store resolved");
+        // A NOT_REDEEMED attestation with no origin proves nothing: still offered.
+        let not_seen = NablaTxidAttestation { txid: origin_txid, status: "NOT_REDEEMED".into(), ..Default::default() };
+        wallet.set_fact_chain(Some(mk_chain(alloc::vec![not_seen]))).expect("store not-seen");
+        assert_eq!(
+            wallet.list_scars(), alloc::vec![([7u8; 32], 1000u64)],
+            "NOT_REDEEMED must leave the inherited taint in place",
+        );
+
+        // KI#221 — REDEEMED / BURNED (the KI#180 "resolving" statuses) no longer
+        // clear: consumed is not backed, and an upstream burn would launder
+        // every downstream holder. Still offered.
+        for st in ["REDEEMED", "BURNED"] {
+            let bare = NablaTxidAttestation {
+                txid: origin_txid, status: st.into(), nabla_tick: reg + 10 * floor, ..Default::default()
+            };
+            wallet.set_fact_chain(Some(mk_chain(alloc::vec![bare]))).expect("store bare");
+            assert_eq!(
+                wallet.list_scars(), alloc::vec![([7u8; 32], 1000u64)],
+                "{st} without a settled origin must leave the inherited taint in place",
+            );
+        }
+
+        // A REGISTERED origin one second short of the settle floor: still offered.
+        wallet.set_fact_chain(Some(mk_chain(alloc::vec![settled(reg + floor - 1)]))).expect("store unsettled");
+        assert_eq!(
+            wallet.list_scars(), alloc::vec![([7u8; 32], 1000u64)],
+            "an origin held under the settle floor must not clear",
+        );
+
+        // R53 (W7a): past the floor but signed by an OODS-UNHEALTHY node → still offered.
+        let mut eclipsed = settled(reg + 10 * floor);
+        eclipsed.oods_healthy = false;
+        wallet.set_fact_chain(Some(mk_chain(alloc::vec![eclipsed]))).expect("store eclipsed");
+        assert_eq!(
+            wallet.list_scars(), alloc::vec![([7u8; 32], 1000u64)],
+            "an OODS-unhealthy node's vouch must not clear the inherited taint",
+        );
+
+        // The origin's registration SETTLED (held >= floor) → clean, not offered.
+        wallet.set_fact_chain(Some(mk_chain(alloc::vec![settled(reg + floor)]))).expect("store settled");
         assert!(
             wallet.list_scars().is_empty(),
-            "once the inherited txid is resolved the link is clean — not a burn target",
+            "once the inherited origin is SETTLED the link is clean — not a burn target",
         );
     }
 
@@ -6155,6 +7045,61 @@ mod tests {
         assert_eq!(wallet.fact_chain().unwrap(), chain.as_slice());
     }
 
+    /// §5.2.2c — the wallet must PERSIST the lock Core stamped, or its own anchor
+    /// guard refuses the commit. This is the failure that blocked the claim
+    /// redeem: Core bound a non-zero `wall_clock_lock` into the receipt while the
+    /// wallet recomputed with 0.
+    ///
+    /// Drives BOTH directions: the guard rejects while the wallet has not stored
+    /// it, and accepts once `set_wall_clock_lock` has been called with Core's
+    /// value. The reject half is what fails if the field stops being bound.
+    #[test]
+    fn anchor_guard_needs_the_wallet_to_hold_the_stamped_lock() {
+        let storage = MemStorage::new();
+        let mut wallet =
+            Wallet::create("u", "u@x", "k", "/w", storage, TestPlatform).unwrap();
+
+        // What Core produced at a claim's self-redeem: a stamped lock, and
+        // hibernation carried forward rather than cleared.
+        let stamped_lock: u64 = 1_763_072_000;
+        let carried_hibernation: u64 = 1_700_000_500;
+        wallet.set_hibernation_until(carried_hibernation);
+
+        let core_hash = axiom_core_logic::compute::compute_state_hash(
+            wallet.public_key(), 500, 3, carried_hibernation, stamped_lock,
+        0, 0, &axiom_core_logic::types::WalletFormat::CURRENT,
+    );
+        let receipt = axiom_core_logic::receipt::build_redeem_receipt(
+            axiom_core_logic::receipt::RedeemReceiptInputs {
+                sender_state: None,
+                oods_flag: None,
+                cheque_txid: [0u8; 32],
+                produced_state_id: [7u8; 32],
+                new_wallet_seq: 3,
+                commitment_hash: [0u8; 32],
+                witness_sigs: vec![],
+                required_k: 3,
+                core_id: [0u8; 32],
+                fee_breakdown: vec![],
+                state_hash: core_hash,
+                is_dev_class: true,
+            },
+        );
+        let mut rc = Vec::new();
+        ciborium::into_writer(&receipt, &mut rc).unwrap();
+
+        // Wallet has NOT stored the lock yet ⇒ its recompute uses 0 ⇒ refuse.
+        let err = wallet.assert_receipt_anchors_state(&rc, 500, 3)
+            .expect_err("a wallet that has not persisted the stamped lock must \
+                         refuse to commit — this is the claim-redeem blocker");
+        assert_eq!(err.code, ErrorCode::FactChainCorrupted);
+
+        // Persist what Core returned ⇒ the recompute matches ⇒ commit allowed.
+        wallet.set_wall_clock_lock(stamped_lock);
+        wallet.assert_receipt_anchors_state(&rc, 500, 3)
+            .expect("once the wallet holds Core's stamped lock, the receipt anchors");
+    }
+
     #[test]
     fn anchor_guard_rejects_state_hash_mismatch() {
         // YPX-020 anchor guard: a typed receipt whose state_hash does NOT anchor
@@ -6166,6 +7111,7 @@ mod tests {
             Wallet::create("u", "u@x", "k", "/w", storage, TestPlatform).unwrap();
         let bad_receipt = axiom_core_logic::receipt::build_redeem_receipt(
             axiom_core_logic::receipt::RedeemReceiptInputs {
+                sender_state: None,
                 oods_flag: None,
                 cheque_txid: [0u8; 32],
                 produced_state_id: [7u8; 32],
@@ -6175,7 +7121,7 @@ mod tests {
                 required_k: 3,
                 core_id: [0u8; 32],
                 fee_breakdown: vec![],
-                state_hash: [0xABu8; 32], // ≠ compute_state_hash(pk, 500, 3, 0)
+                state_hash: [0xABu8; 32], // ≠ compute_state_hash(pk, 500, 3, 0, 0, 0)
                 is_dev_class: true,
             },
         );
@@ -6196,10 +7142,13 @@ mod tests {
             Wallet::create("u", "u@x", "k", "/w", storage, TestPlatform).unwrap();
         // fresh wallet hibernation_until == 0
         let good_hash = axiom_core_logic::compute::compute_state_hash(
-            wallet.public_key(), 500, 3, 0,
-        );
+            // A wallet with no claimed stake: the lock is zero.
+            wallet.public_key(), 500, 3, 0, 0,
+        0, 0, &axiom_core_logic::types::WalletFormat::CURRENT,
+    );
         let good_receipt = axiom_core_logic::receipt::build_redeem_receipt(
             axiom_core_logic::receipt::RedeemReceiptInputs {
+                sender_state: None,
                 oods_flag: None,
                 cheque_txid: [0u8; 32],
                 produced_state_id: [7u8; 32],
@@ -6228,10 +7177,12 @@ mod tests {
         produced_state_id: [u8; 32],
     ) -> Vec<u8> {
         let h = axiom_core_logic::compute::compute_state_hash(
-            wallet.public_key(), balance, seq, 0,
-        );
+            wallet.public_key(), balance, seq, 0, 0,
+        0, 0, &axiom_core_logic::types::WalletFormat::CURRENT,
+    );
         let r = axiom_core_logic::receipt::build_redeem_receipt(
             axiom_core_logic::receipt::RedeemReceiptInputs {
+                sender_state: None,
                 oods_flag: None,
                 cheque_txid: [0u8; 32], produced_state_id, new_wallet_seq: seq,
                 commitment_hash: [0u8; 32], witness_sigs: vec![], required_k: 3,
@@ -6266,6 +7217,69 @@ mod tests {
         assert!(!wallet.needs_resync(), "resync flag cleared by revert");
     }
 
+    /// YP-SDK §4.6d / KI#172 — the gate-5 shape: an anchored checkpoint, then a commit that
+    /// adds a FACT link but does not anchor. The revert must bring back the whole anchored
+    /// state — the chain cut to the checkpoint's tip, and the lock and the mark with it.
+    #[test]
+    fn revert_cuts_the_chain_back_and_restores_the_lock_and_the_mark() {
+        use axiom_core_logic::types::FactChain;
+        let storage = MemStorage::new();
+        let mut wallet = Wallet::create("u", "u@x", "k", "/w", storage, TestPlatform).unwrap();
+        let (hib, lock, mark) = (1_789_385_242u64, 1_789_385_130u64, 41u64);
+        wallet.set_hibernation_until(hib);
+        wallet.set_wall_clock_lock(lock);
+        wallet.set_emission_claimed_epoch(mark);
+        let h = axiom_core_logic::compute::compute_state_hash(wallet.public_key(), 500, 3, hib, lock, mark, 0, &axiom_core_logic::types::WalletFormat::CURRENT);
+        let r = axiom_core_logic::receipt::build_redeem_receipt(axiom_core_logic::receipt::RedeemReceiptInputs {
+            sender_state: None, oods_flag: None, cheque_txid: [0u8; 32], produced_state_id: [7u8; 32],
+            new_wallet_seq: 3, commitment_hash: [0u8; 32], witness_sigs: vec![], required_k: 3,
+            core_id: [0u8; 32], fee_breakdown: vec![], state_hash: h, is_dev_class: true,
+        });
+        let mut rc = Vec::new();
+        ciborium::into_writer(&r, &mut rc).unwrap();
+        let link_a = (([1u8; 32], [0u8; 32], [7u8; 32]), false);
+        wallet.commit_protocol_transition(vec![7u8; 32], 500, 3, Some(rc), Some(typed_fact_chain(&[link_a]))).unwrap();
+        assert!(wallet.state.last_anchored.is_some(), "the anchored commit checkpoints");
+
+        // A commit that extends the chain but whose state does not anchor (the lock kept
+        // locally while the receipt cleared it — F17).
+        let bad = axiom_core_logic::receipt::build_redeem_receipt(axiom_core_logic::receipt::RedeemReceiptInputs {
+            sender_state: None, oods_flag: None, cheque_txid: [0u8; 32], produced_state_id: [9u8; 32],
+            new_wallet_seq: 4, commitment_hash: [0u8; 32], witness_sigs: vec![], required_k: 3,
+            core_id: [0u8; 32], fee_breakdown: vec![], state_hash: [0xABu8; 32], is_dev_class: true,
+        });
+        let mut rc_b = Vec::new();
+        ciborium::into_writer(&bad, &mut rc_b).unwrap();
+        wallet.set_wall_clock_lock(0);
+        wallet.set_emission_claimed_epoch(0);
+        let link_b = (([2u8; 32], [7u8; 32], [9u8; 32]), false);
+        wallet.commit_protocol_transition(vec![9u8; 32], 499, 4, Some(rc_b), Some(typed_fact_chain(&[link_a, link_b]))).unwrap();
+
+        assert!(wallet.revert_to_last_anchored(), "the chain reaches the checkpoint, so the revert happens");
+        let chain: FactChain = ciborium::from_reader(wallet.fact_chain().unwrap()).unwrap();
+        assert_eq!(chain.links.len(), 1, "the un-anchored link is dropped");
+        assert_eq!(chain.links.last().unwrap().new_state_id, [7u8; 32], "chain tip == restored state_id");
+        assert_eq!(wallet.state_id(), &[7u8; 32]);
+        assert_eq!((wallet.balance(), wallet.wallet_seq()), (500, 3));
+        assert_eq!((wallet.hibernation_until(), wallet.wall_clock_lock(), wallet.emission_claimed_epoch()), (hib, lock, mark),
+            "every field the state hash binds comes back together");
+    }
+
+    /// §4.6d fail-closed half: a chain that never reaches the checkpoint's state is not
+    /// "fixed" by a partial revert — nothing moves and the caller arms resync.
+    #[test]
+    fn revert_refuses_when_the_chain_cannot_reach_the_checkpoint() {
+        let storage = MemStorage::new();
+        let mut wallet = Wallet::create("u", "u@x", "k", "/w", storage, TestPlatform).unwrap();
+        let rc = anchoring_receipt_bytes(&wallet, 500, 3, [7u8; 32]);
+        wallet.commit_protocol_transition(vec![7u8; 32], 500, 3, Some(rc),
+            Some(typed_fact_chain(&[(([1u8; 32], [0u8; 32], [7u8; 32]), false)]))).unwrap();
+        wallet.state.fact_chain = Some(typed_fact_chain(&[(([3u8; 32], [5u8; 32], [6u8; 32]), false)]));
+        wallet.set_balance(999);
+        assert!(!wallet.revert_to_last_anchored(), "no link ends at the checkpoint state → no revert");
+        assert_eq!(wallet.balance(), 999, "nothing was reverted");
+    }
+
     #[test]
     fn revert_with_no_checkpoint_returns_false() {
         let storage = MemStorage::new();
@@ -6286,6 +7300,7 @@ mod tests {
         // A NON-anchoring commit (receipt.state_hash ≠ expected for 700/4).
         let bad = axiom_core_logic::receipt::build_redeem_receipt(
             axiom_core_logic::receipt::RedeemReceiptInputs {
+                sender_state: None,
                 oods_flag: None,
                 cheque_txid: [0u8; 32], produced_state_id: [9u8; 32], new_wallet_seq: 4,
                 commitment_hash: [0u8; 32], witness_sigs: vec![], required_k: 3,
@@ -6423,11 +7438,13 @@ mod tests {
         let mk = |tx: u8, prev: [u8; 32], new: [u8; 32]| FactLink {
             tx_id: [tx; 32], previous_state_id: prev, new_state_id: new,
             amount: 1000, required_k: 3, tick: 0, witnesses: Vec::new(),
-            nabla_confirmation: None, receiver_contact: None, burn_proof: None,
+            nabla_confirmation: None, burn_proof: None,
             burn_target_tx_id: None,
             sender_anchor: None, is_dev_class: false, recall_proof: None,
+            out_of_order_confirmation: None,
             inherited_scar_txids: Vec::new(),
             inherited_scar_resolutions: Vec::new(),
+            receiver_witness: None,
         };
         let chain = FactChain {
             checkpoint: Some(FactCheckpoint {
@@ -6453,6 +7470,50 @@ mod tests {
             .expect("provisional-checkpoint chain must be accepted (SEC-07 anchor-skip)");
         assert_eq!(wallet.fact_chain().unwrap(), bytes.as_slice());
         assert_eq!(wallet.state_id(), &[7u8; 32]);
+    }
+
+    /// Fork Settlement W7e — a register ack reporting `Held([t])` is RECORDED
+    /// and `diagnose()` offers "burn <amount> of cheque <t>"; nothing is burned
+    /// (balance, state, chain and outbox untouched — RULE 5B). `Wait` keeps the
+    /// hold; `Ok` releases it. Mutations: auto-burn on record (touch the
+    /// chain/outbox) / drop the recorded field / `Wait` clears → red.
+    #[test]
+    fn held_ack_is_recorded_and_diagnose_offers_burn_without_burning() {
+        use crate::types::NablaProvenance as P;
+        let t = [0x5Au8; 32];
+        let storage = MemStorage::new();
+        let mut w = Wallet::create("h", "h@axiom", "k", "/w", storage, TestPlatform).unwrap();
+        w.state.fact_chain = Some(typed_fact_chain(&[((t, [0u8; 32], [9u8; 32]), false)]));
+        // The ack exactly as Nabla serializes it (serde external tag,
+        // `[u8; 32]` = an array of integers), through the ONE parser.
+        let ack = {
+            use ciborium::Value;
+            let txid = Value::Array(t.iter().map(|b| Value::Integer((*b).into())).collect());
+            let body = Value::Map(vec![(Value::Text("provenance".into()),
+                Value::Map(vec![(Value::Text("Held".into()), Value::Array(vec![txid]))]))]);
+            let mut buf = Vec::new();
+            ciborium::into_writer(&Value::Map(vec![(Value::Text("RegisterAck".into()), body)]), &mut buf).unwrap();
+            buf
+        };
+        let before_files = w.storage.files.borrow().clone();
+        let (bal, sid, fc) = (w.balance(), w.state.state_id.clone(), w.state.fact_chain.clone());
+        w.record_nabla_provenance(crate::machines::ack_parsers::register_ack_provenance(&ack));
+        assert_eq!(w.provenance_held(), Some(&[t][..]), "Held must be recorded on the wallet");
+        assert_eq!(w.last_ack_provenance(), Some(&P::Held(vec![t])));
+        let acts = w.diagnose().unwrap();
+        let burn = acts.iter().find(|a| a.action == "burn" && a.detail == hex::encode(t))
+            .expect("diagnose() must offer the burn-to-release action for the held cheque");
+        assert!(burn.reason.contains(&axiom_denomination::format_axc(1000)), "names the amount: {}", burn.reason);
+        assert!(burn.reason.contains("double-spend") && burn.reason.contains("release"));
+        // Reported, never done.
+        assert_eq!((w.balance(), &w.state.state_id, &w.state.fact_chain), (bal, &sid, &fc));
+        assert_eq!(*w.storage.files.borrow(), before_files, "nothing written — no burn submitted");
+        // Wait is not a release; Ok is.
+        w.record_nabla_provenance(Some(P::Wait));
+        assert_eq!(w.provenance_held(), Some(&[t][..]));
+        w.record_nabla_provenance(Some(P::Ok));
+        assert_eq!(w.provenance_held(), None);
+        assert!(!w.diagnose().unwrap().iter().any(|a| a.detail == hex::encode(t)));
     }
 
     #[test]

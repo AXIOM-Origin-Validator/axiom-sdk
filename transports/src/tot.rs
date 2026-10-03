@@ -1,6 +1,14 @@
 //! TOT outbound transport — direct TCP submission of a UMP envelope
 //! to a TOT instance's raw-TCP intake leg.
 //!
+//! ⚠ RELOCATED 2026-09-13 from `sdk/client/src/tot_outbound.rs`
+//! (`AXIOM_DESIGN_CarrierBoundary.md` §4.7, KI#154). The SDK provides no
+//! connection method; a transport does. The code is unchanged. A transport
+//! that uses it reads the wallet's `outbox/`, resolves the `To:` validator to
+//! its `tot:` address from `axiom_sdk::validator_table()`, and submits the
+//! `.eml` bytes — TOT stores them verbatim in the validator's maildir, so the
+//! envelope is the same one Kiddo would SMTP (§4.4).
+//!
 //! Wire shape is YPX-019 §4 (matches the FATMAMA legacy receiver):
 //! `u32-LE length || CBOR UMP bytes`, one envelope per connection,
 //! sender closes the connection after the body is written. TOT
@@ -33,6 +41,20 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// One envelope per connection — the stream is closed by the sender
 /// after the body finishes writing.
+/// Submit a UMP envelope to ONE validator's TOT endpoint.
+///
+/// ⚠ **There is deliberately no rotation or alternate here.** A connect failure
+/// means "this validator was unreachable over TOT, right now" — and acting on
+/// that is the CLIENT's job, not the SDK's (YP-SDK §5.1/§6.5; decided
+/// 2026-08-19). The same validator may be perfectly reachable over another
+/// carrier it advertises, so the SDK cannot conclude it is "bad" without owning
+/// carrier topology and failover policy, which belong to the app.
+///
+/// If you are here because a down validator keeps being re-picked: record the
+/// failure on the wallet's REACHABILITY list (`axiom_sdk::validator_avoid::
+/// record_failure`, or `sdk_mark_validator_failed` over the FFI) — a decaying
+/// penalty that orders selection. NOT `add_to_reactive_blacklist`: that list
+/// means "diverged ledger" and feeds TX_HEAL (YP-SDK §5.1). KI#98, KI#154.
 pub fn submit_via_tot(addr: &str, ump_bytes: &[u8]) -> SdkResult<()> {
     if ump_bytes.is_empty() {
         return Err(SdkError::fatal(

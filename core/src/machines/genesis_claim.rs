@@ -30,12 +30,12 @@
 //! env-running integration gate (boot `axiom-env`, claim, assert
 //! `balance > 0`), per `[[feedback_machine_drift_risk]]`:
 //!
-//! 1. **CL1 `tx_json`** ([`build_cl1_tx_json`]). The wasm CL1-input
-//!    builder (`axiom_sdk_wasm::cl1_inputs`) strips the legacy bool
-//!    discriminators (`is_genesis_claim`, …) and rebuilds `TxKind` from
-//!    them — so the JSON must carry `is_genesis_claim: true`, not the
-//!    `kind` field. We serialize the typed `Transaction` and inject the
-//!    bool.
+//! 1. **CL1 input.** The typed `Transaction` + pre-state ride
+//!    `IoRequest::RunCl1` as Core types (KI#242, 2026-10-02); the kind is
+//!    the `kind` field. ~~The wasm CL1-input builder rebuilt `TxKind` from
+//!    legacy bools in a JSON `tx_json`, so the machine injected
+//!    `is_genesis_claim: true`~~ — gone 2026-09-07 (bools) and 2026-10-02
+//!    (JSON).
 //! 2. **Inbound response shape** ([`parse_response`]). The carrier receive
 //!    leg (kiddo on browser) strips the email wrapper and lands **raw
 //!    CBOR** in the inbox — MIME never reaches no_std machine code (Linux
@@ -67,6 +67,29 @@ pub struct GenesisValidator {
 /// Immutable configuration for a genesis claim fund round.
 #[derive(Debug, Clone)]
 pub struct GenesisClaimConfig {
+    // §5.2.3 — the SUBSIDY TIER this claim is for (0 = ordinary genesis airdrop,
+    // 2 = Foundation, 3 = Bootstrap). Mirrors the native path, which takes it
+    // from `wallet.take_stake_claim_pending()` at register time. It MUST reach
+    // `build_fact_confirm_request` — that leg is where the pool grant fires, so
+    // a hardcoded 0 makes a tier-2/3 claim a silent no-op at the pool while the
+    // transaction succeeds.
+    pub stake_claim_tier: u8,
+    // §5.2.2c KI#132 — the wallet state this machine's registration announces.
+    // DECLARED, verified by Nabla against the k-signed `receipt.state_hash`.
+    // The balance is the wallet's own (`wallet.balance()`), like every other
+    // machine: a claim's send leaves it UNCHANGED (YP §17.11.2 step 3, KI#251).
+    // ~~Not configured — the CREDITED balance from
+    // `genesis_claim_declared_balance` (ForkSettlement §9m)~~ — that builder
+    // mirrored Core's send-side credit, which was the defect; both deleted
+    // 2026-10-02.
+    pub declared_balance: u64,
+    // (no `declared_hibernation_until`: the register declares the hibernation
+    // the claim PRODUCES — `Transaction::produced_hibernation_until`, Core's
+    // rule — never the wallet's pre-round value; see the register step.)
+    pub declared_wall_clock_lock: u64,
+    pub declared_emission_claimed_epoch: u64, // §4.2a — the sixth §15 field, same rule as the lock
+    pub declared_stake_floor_until: u64, // ValidatorJoin §6b.13 — the seventh §15 field, same rule
+    pub declared_wallet_format: axiom_core_logic::types::WalletFormat, // §6b.13 — the format block
     pub private_key: Vec<u8>,
     pub public_key: Vec<u8>,
     /// The wallet's own Standard-tier address (self-send target).
@@ -109,6 +132,13 @@ pub struct GenesisFundOutcome {
     /// bytes) — the caller stashes it so the next op carries a reading
     /// (recoveries REQUIRE one under Core's §8.5 gate).
     pub oods_attestation_cbor: Option<Vec<u8>>,
+    /// §5.2.2c — the hibernation the claim's state carries (Core's
+    /// `produced_hibernation_until`): the caller MUST commit it with the state
+    /// (`commitGenesisFund`), or the wallet's own §15 state disagrees with the
+    /// k-signed receipt — measured natively 2026-09-06 as
+    /// E_STAKE_LOCK_TIME_DISAGREEMENT at the claim's redeem. 0 for a tier-0
+    /// airdrop.
+    pub produced_hibernation_until: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +263,7 @@ impl GenesisClaimMachine {
             &new_state,
             &self.accumulated_sigs,
             true, // genesis claim
+            self.cfg.stake_claim_tier, // §5.2.3 the subsidy tier (0 = ordinary airdrop)
         ) {
             Ok(m) => m,
             Err(_) => return self.finish(), // can't build → finish unconfirmed
@@ -247,6 +278,27 @@ impl GenesisClaimMachine {
     }
 
     /// Build the final outcome and transition to `Done`.
+
+    /// YPX-022 RECALL: serde-CBOR of the built transaction — `Some` from the
+    /// moment the tx is signed, so it is readable on success AND on failure.
+    ///
+    /// ⚠ A GENESIS / POOL / STAKE CLAIM IS A SELF-TRANSACTION, so it writes TWO FACT links under one
+    /// txid (YPX-001 §1.2.1) — the only shape on which KI#189's
+    /// `unresolved_target_index` differs from a plain first-match. Until
+    /// 2026-09-17 NOTHING retained these transactions on either the native or
+    /// the browser path, so that case could not be recalled at all, let alone
+    /// tested: `last_send_tx_cbor` was added (2026-07-04) purely to feed one
+    /// soak flag from `send()`, and the flag was itself dead for three weeks
+    /// (KI#194). The owner's ruling 2026-09-17: "recall should work for
+    /// self-transaction". Mirrors `SendMachine::built_tx_cbor`; the driver
+    /// stashes it via `wallet.set_last_send_tx_cbor()` / `stashLastSendTx`.
+    pub fn built_tx_cbor(&self) -> Option<alloc::vec::Vec<u8>> {
+        let tx = self.tx.as_ref()?;
+        let mut buf = alloc::vec::Vec::new();
+        ciborium::into_writer(tx, &mut buf).ok()?;
+        Some(buf)
+    }
+
     fn finish(&mut self) -> StepResult<GenesisFundOutcome> {
         self.phase = Phase::Done;
         StepResult::Done(GenesisFundOutcome {
@@ -257,7 +309,17 @@ impl GenesisClaimMachine {
             witness_count: self.accumulated_sigs.len(),
             registered: self.registered,
             oods_attestation_cbor: core::mem::take(&mut self.ack_oods_cbor),
+            produced_hibernation_until: self.produced_hibernation_until(),
         })
+    }
+
+    /// §5.2.2c — the `hibernation_until` of the state this claim PRODUCED, by
+    /// Core's own rule (`Transaction::produced_hibernation_until` →
+    /// `hibernation_until_for`): the tier-2/3 stake lock window from the
+    /// claim's epoch, 0 for an ordinary airdrop. The register declares it and
+    /// the caller commits it, exactly as the native `fund_genesis` does.
+    fn produced_hibernation_until(&self) -> u64 {
+        self.tx.as_ref().map(|t| t.produced_hibernation_until()).unwrap_or(0)
     }
 
     fn fatal(msg: impl Into<String>) -> StepResult<GenesisFundOutcome> {
@@ -335,6 +397,22 @@ impl Machine for GenesisClaimMachine {
                 n.copy_from_slice(&bytes[..8]);
                 self.nonce = u64::from_le_bytes(n);
 
+                // KI#152 (b), 2026-09-13: a subsidised stake claim (tier 2/3) is
+                // built ONLY to the claimant's Standard-tier address — Core
+                // refuses any other tier (E_STAKE_CLAIM_TIER_INVALID); refuse
+                // here first so a mis-addressed claim never spends a round.
+                if matches!(self.cfg.stake_claim_tier, 2 | 3) {
+                    let ok = matches!(
+                        axiom_core_logic::wallet_id::extract_security_level(&self.cfg.address),
+                        Ok((k, pt)) if k == axiom_core_logic::wallet_id::K_DEFAULT
+                            && pt == axiom_core_logic::wallet_id::PROOF_TYPE_DMAP
+                    );
+                    if !ok {
+                        return Self::fatal(alloc::format!(
+                            "stake claim must be addressed to the Standard-tier (k=3) address; {} is not (KI#152)",
+                            self.cfg.address));
+                    }
+                }
                 let tx = match crate::ump::build_genesis_claim_transaction(
                     &self.cfg.private_key,
                     &self.cfg.public_key,
@@ -344,24 +422,25 @@ impl Machine for GenesisClaimMachine {
                     self.nonce,
                     self.epoch,
                     self.cfg.core_id,
+                    // §5.2.3 — the armed tier selects the TxKind. Without it a tier-2/3
+                    // amount ships as a plain GenesisClaim and Core refuses it with
+                    // GenesisClaimInvalidAmount (measured from a real browser claim).
+                    self.cfg.stake_claim_tier,
                 ) {
                     Ok(t) => t,
                     Err(e) => return StepResult::Err(e),
                 };
 
-                let tx_json = match build_cl1_tx_json(&tx) {
-                    Ok(j) => j,
-                    Err(e) => return StepResult::Err(e),
-                };
-                let state_json = build_cl1_state_json(&self.cfg.public_key, &tx.consumed_state_id);
+                let current_state = cl1_genesis_pre_state(&self.cfg.public_key, &tx.consumed_state_id);
 
-                self.tx = Some(tx);
+                self.tx = Some(tx.clone());
                 self.phase = Phase::AwaitCl1;
                 StepResult::Yield(IoRequest::RunCl1 {
-                    tx_json,
-                    current_state_json: state_json,
-                    prev_receipts_json: None,
-                    fact_chain_json: None,
+                    transaction: alloc::boxed::Box::new(tx),
+                    current_state: Some(current_state),
+                    prev_receipts_cbor: None,
+                    fact_chain_cbor: None,
+                    fact_certificates: Vec::new(),
                     client_private_key: self.cfg.private_key.clone(),
                 })
             }
@@ -516,11 +595,22 @@ impl Machine for GenesisClaimMachine {
                         .as_ref()
                         .map(|t| t.consumed_state_id)
                         .unwrap_or([0u8; 32]);
+                    // ForkSettlement wave 2a — the claim tx's leg.
+                    let leg = match self.tx.as_ref().map(
+                        axiom_core_logic::nabla_wire::LegPreimage::send_of,
+                    ) {
+                        Some(Ok(l)) => l,
+                        _ => return StepResult::Err(SdkError::fatal(
+                            ErrorCode::InternalError,
+                            "genesis: no register leg (claim tx missing or client_pk not 32 bytes)",
+                        )),
+                    };
                     self.register_msg = match build_register_message(
                         &self.cfg.public_key,
                         &self.cfg.address,
                         &self.txid,
                         &self.receipt_cbor,
+                        &leg,
                         self.cfg.amount,
                         &consumed,
                         &self.produced_state_id,
@@ -529,6 +619,28 @@ impl Machine for GenesisClaimMachine {
                         false, // not HAL re-anchor
                         false, // not RECALL,
                         None, // genesis claim is never a burn
+                        &self.cfg.private_key, // KI#46: sign the client state-sig
+                        // KI#132: the state this registration announces — verified by
+                        // Nabla against the k-signed receipt.state_hash. KI#251: the
+                        // wallet's own (unchanged) balance — the claim's send credits
+                        // nothing; the pool funds it at the redeem.
+                        self.cfg.declared_balance,
+                        // §5.2.2c — the hibernation the claim PRODUCED: Core binds
+                        // `tx.produced_hibernation_until()` into the k-signed
+                        // `new_state_hash` (`validation.rs`, `new_hibernation`), so
+                        // a tier-2/3 stake claim's register must declare THAT, or
+                        // Nabla's §15 recompute never reproduces the receipt.
+                        // ~~`self.cfg.declared_hibernation_until`~~ — the wallet's
+                        // PRE-round value (0 for a claimant): right for a tier-0
+                        // airdrop (its kind hibernates for 0), wrong for every
+                        // stake claim. The native path stamps the same value
+                        // before registering (`send.rs::fund_genesis`,
+                        // `hibernation_until_for`). One rule: Core's.
+                        self.produced_hibernation_until(),
+                        self.cfg.declared_wall_clock_lock,
+                        self.cfg.declared_emission_claimed_epoch,
+                        self.cfg.declared_stake_floor_until, // §6b.13
+                        self.cfg.declared_wallet_format, // §6b.13
                     ) {
                         Ok(m) => m,
                         Err(e) => return StepResult::Err(e),
@@ -622,19 +734,12 @@ impl Machine for GenesisClaimMachine {
     }
 }
 
-/// Serialize the typed [`Transaction`] to the CL1 `tx_json` the wasm
-/// AVM input-builder expects: legacy bool discriminators, not `kind`.
-/// See the module-level boundary note (1).
-fn build_cl1_tx_json(tx: &Transaction) -> Result<Vec<u8>, SdkError> {
-    let mut v = serde_json::to_value(tx)
-        .map_err(|e| SdkError::fatal(ErrorCode::InternalError, format!("genesis: tx to json: {e}")))?;
-    if let Some(obj) = v.as_object_mut() {
-        // The wasm CL1 builder reads `is_genesis_claim` and ignores `kind`.
-        obj.insert("is_genesis_claim".to_string(), serde_json::Value::Bool(true));
-    }
-    serde_json::to_vec(&v)
-        .map_err(|e| SdkError::fatal(ErrorCode::InternalError, format!("genesis: json to vec: {e}")))
-}
+// (was `build_cl1_tx_json`: serialised the typed `Transaction` to JSON for the
+// CL1 driver. KI#242 — the `Transaction` itself now rides `IoRequest::RunCl1`.
+// Its history note, still true: the JSON once RE-EXPRESSED the kind as legacy
+// bools, hardcoded `is_genesis_claim: true` for a tier-2/3 claim — Core refused
+// it with `GenesisClaimInvalidAmount`; the kind rides the `kind` field.)
+
 
 /// Build the typed Nabla register `WireMessage::Register` for the genesis
 /// claim (mirrors `axiom_sdk::nabla::build_register_message`). `old_state`
@@ -655,9 +760,15 @@ pub(crate) fn build_register_message(
     // from the round. Decoded here so the K3Receipt ships the REAL
     // commitment inputs (state_hash / wallet_seq / commitment_hash / epoch /
     // fees / oods_flag / is_dev_class) — what `verify_seq_proof` and Nabla's
-    // commitment-chain verify check the k signatures against. Empty slice →
-    // legacy skeleton (no seq-proof weight).
+    // commitment-chain verify check the k signatures against.
+    // ⚠ ForkSettlement wave 2a (2026-09-28): an EMPTY slice is an ERROR. It
+    // used to build the legacy skeleton (zeroed commitment inputs), which
+    // Nabla's door step 5b′ refuses and whose missing fields no longer decode.
     receipt_cbor: &[u8],
+    // ForkSettlement wave 2a — the leg this register announces
+    // (`Registration::preimage`): `LegPreimage::send_of(&tx)` for the
+    // send-shaped machines, `Redeem` for the redeem machine.
+    preimage: &axiom_core_logic::nabla_wire::LegPreimage,
     // Fee-cap input for fee-carrying registers; inert on empty fees.
     tx_amount: u64,
     old_state: &[u8; 32],
@@ -675,8 +786,26 @@ pub(crate) fn build_register_message(
     is_recall: bool,
     // YPX-001 §1.5.1a: Some(target) on a burn send's register.
     burn_target_tx_id: Option<[u8; 32]>,
+    // KI#46 — the wallet's Ed25519 seed, to sign the YPX-009 client
+    // state-sig. Machine-path registers used to ship client_pk=[0;32]
+    // (the zero-pk gossip exemption): they propagated but carried NO
+    // authorship. Signing here is the prerequisite for closing that
+    // exemption (KnownIssues KI#46 follow-ups).
+    client_private_key: &[u8],
+    // §5.2.2c KI#132 — the `compute_state_hash` preimage fields a Registration
+    // did not carry. DECLARED, never trusted: Nabla recomputes and compares to
+    // the k-signed `receipt.state_hash`. ⚠ MUST match what the wallet committed
+    // for THIS transition — the SECOND builder (`sdk/client/src/nabla.rs`) does
+    // the same, and the two must not drift (nabla_wire.rs:11 already flags the
+    // pair).
+    declared_balance: u64,
+    declared_hibernation_until: u64,
+    declared_wall_clock_lock: u64,
+    declared_emission_claimed_epoch: u64, // §4.2a — the sixth §15 field, same rule as the lock
+    declared_stake_floor_until: u64, // ValidatorJoin §6b.13 — the seventh §15 field, same rule
+    declared_wallet_format: axiom_core_logic::types::WalletFormat, // §6b.13 — the format block
 ) -> Result<Vec<u8>, SdkError> {
-    use axiom_core_logic::nabla_wire::{DeedTransaction, K3Receipt, Registration, WireMessage};
+    use axiom_core_logic::nabla_wire::{DeedTransaction, Registration, WireMessage};
 
     let new_state: [u8; 32] = produced_state_id.try_into().map_err(|_| {
         SdkError::fatal(ErrorCode::InternalError, "register: produced_state_id not 32 bytes")
@@ -702,51 +831,56 @@ pub(crate) fn build_register_message(
     }
 
     let is_dev_claim = axiom_core_logic::wallet_id::is_dev_wallet(address);
-    let canonical: Option<axiom_core_logic::types::Receipt> = if receipt_cbor.is_empty() {
-        None
-    } else {
-        match ciborium::from_reader(receipt_cbor) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                return Err(SdkError::fatal(
-                    ErrorCode::InternalError,
-                    alloc::format!("register: canonical receipt decode: {e}"),
-                ))
-            }
-        }
-    };
-    let mut receipt = match &canonical {
-        Some(r) => {
-            let mut rt = K3Receipt::from_witness_values_with_fees(
-                old_state.as_slice(), new_state.as_slice(), &sig_values,
-                tx_amount, r.state_hash, r.new_wallet_seq,
-                r.commitment_hash, r.epoch, r.fee_breakdown.clone(),
-            );
-            rt.oods_flag = r.oods_flag;
-            rt.is_dev_class = r.is_dev_class;
-            rt
-        }
-        None => K3Receipt::from_witness_values(old_state.as_slice(), new_state.as_slice(), &sig_values),
-    };
-    if canonical.is_none() {
-        receipt.is_dev_class = is_dev_claim;
-    }
+    let canonical: axiom_core_logic::types::Receipt = skeleton_free_receipt(receipt_cbor)?;
+    // ONE builder (KI#38): hand-copying fields here missed `confidence_index`
+    // — see `types::k3_receipt_from_canonical`.
+    let receipt = crate::types::k3_receipt_from_canonical(
+        old_state.as_slice(), new_state.as_slice(), &sig_values,
+        tx_amount, &canonical,
+    );
 
     let reg = Registration {
+        declared_balance,
+        declared_hibernation_until,
+        declared_wall_clock_lock,
+        declared_emission_claimed_epoch,
+        declared_stake_floor_until,
+        declared_wallet_format,
+        fob_claim: None, // §10.0 — genesis register is not a fee claim
         is_recall,
         wallet_id,
+        // YP §16.14.12 v2.19.0 (KI#149): the registration's class is derived
+        // from the claimant address (3 for every online tier; the ark member
+        // never genesis-claims — it charges), never stamped as a literal.
+        k_tier: crate::wallet_id_state_class_k(address).ok_or_else(|| SdkError::fatal(
+            ErrorCode::InternalError, "register: claimant address decodes no tier"))?,
         old_state: *old_state,
         new_state,
         tx_hash,
         receipt,
-        client_pk: [0u8; 32],
-        client_sig: Vec::new(),
+        // KI#46: real authorship — pk + a sig the flood/AE verify. An
+        // empty sig with a non-zero pk is dropped mesh-wide, so a local
+        // signing failure must surface, never ship.
+        client_pk: wallet_id,
+        client_sig: {
+            let sig = crate::state_sig::sign_client_state(
+                client_private_key, public_key, address, &new_state, &tx_hash,
+            );
+            if sig.is_empty() {
+                return Err(SdkError::fatal(
+                    crate::errors::ErrorCode::InternalError,
+                    "KI#46: client state-sig failed locally (malformed wallet seed) — \
+                     register not built".to_string(),
+                ));
+            }
+            sig
+        },
         is_genesis_claim,
         is_hal_reanchor,
-        partial_bridge: None,
         claimant_wallet_id: String::from(address),
         is_dev_claim,
         burn_target_tx_id,
+        preimage: preimage.clone(), // ForkSettlement wave 2a — door step 5b′
     };
     let deed_tx = DeedTransaction {
         sender_wallet_id: wallet_id,
@@ -762,16 +896,53 @@ pub(crate) fn build_register_message(
     Ok(buf)
 }
 
-/// Build the CL1 `current_state_json` for the genesis pre-state
-/// (balance 0, wallet_seq 0, state_id = genesis state id).
-fn build_cl1_state_json(public_key: &[u8], consumed_state_id: &[u8; 32]) -> Vec<u8> {
-    let state = serde_json::json!({
-        "public_key": public_key,
-        "balance": 0u64,
-        "state_id": consumed_state_id.as_slice(),
-        "wallet_seq": 0u64,
-    });
-    serde_json::to_vec(&state).unwrap_or_else(|_| b"null".to_vec())
+/// Decode the canonical Receipt a register must ship. An EMPTY slice is the
+/// legacy "skeleton" path — an ERROR since ForkSettlement wave 2a: a skeleton
+/// K3Receipt (zeroed commitment inputs) can never pass Nabla's door step 5b′,
+/// and its missing fields no longer decode on the wire. Refused here, with the
+/// reason, before anything is sent.
+pub(crate) fn skeleton_free_receipt(
+    receipt_cbor: &[u8],
+) -> Result<axiom_core_logic::types::Receipt, SdkError> {
+    if receipt_cbor.is_empty() {
+        return Err(SdkError::fatal(
+            ErrorCode::InternalError,
+            "register: no canonical receipt — a skeleton K3Receipt cannot be verified by \
+             Nabla (ForkSettlement wave 2a, door step 5b′); refusing to build the register",
+        ));
+    }
+    ciborium::from_reader(receipt_cbor).map_err(|e| {
+        SdkError::fatal(
+            ErrorCode::InternalError,
+            alloc::format!("register: canonical receipt decode: {e}"),
+        )
+    })
+}
+
+/// The CL1 `current_state` for the genesis pre-state (balance 0,
+/// wallet_seq 0, state_id = genesis state id, every §15 history term 0, the
+/// current format block). Typed (KI#242): was a `json!` map Core's serde
+/// defaults completed.
+fn cl1_genesis_pre_state(
+    public_key: &[u8],
+    consumed_state_id: &[u8; 32],
+) -> axiom_core_logic::types::WalletState {
+    axiom_core_logic::types::WalletState {
+        public_key: public_key.to_vec(),
+        balance: 0,
+        wallet_seq: 0,
+        state_id: *consumed_state_id,
+        auth_hash: None,
+        wallet_id: None,
+        group_members: None,
+        hibernation_until: 0,
+        wall_clock_lock: 0,
+        emission_claimed_epoch: 0,
+        // ValidatorJoin §6b.13 — a wallet's first state has no floor and the
+        // current format block.
+        stake_floor_until: 0,
+        wallet_format: axiom_core_logic::types::WalletFormat::CURRENT,
+    }
 }
 
 /// Extract the fields we need from one inbound response. The inbox holds
@@ -902,6 +1073,27 @@ mod tests {
     use axiom_core_logic::types::{TxKind, WitnessRequest};
     use ed25519_dalek::SigningKey;
 
+    /// ForkSettlement wave 2a — the skeleton register path is an ERROR with a
+    /// reason, for every machine (they all build through
+    /// `build_register_message` → `skeleton_free_receipt`). MUTATION: make the
+    /// empty-slice arm fall through to decode → the message assertion goes red.
+    #[test]
+    fn wave2a_skeleton_register_is_refused_with_a_reason() {
+        let err = skeleton_free_receipt(&[]).expect_err("empty receipt = skeleton = refused");
+        assert!(err.message.contains("skeleton") && err.message.contains("5b′"),
+            "the refusal must say WHY: {}", err.message);
+        assert!(skeleton_free_receipt(&[0xFF, 0x00]).is_err(), "garbage is refused too");
+        let err = build_register_message(
+            &[1u8; 32], "alice@axiom.internal/0123456789", &[2u8; 32], &[],
+            &axiom_core_logic::nabla_wire::LegPreimage::Redeem { redeem: axiom_core_logic::types::RedeemPreimage {
+                cheque_txid: [2u8; 32], receiver_pk: [1u8; 32], new_balance: 0,
+                new_state_id: [4u8; 32], consumed_state_id: [3u8; 32],
+            }, cheque: axiom_core_logic::types::OriginRecord { preimage: axiom_core_logic::types::WitnessPreimage { consumed_state_id: [0; 32], client_pk: [0x22; 32], wallet_seq: 1, receiver_wallet_id: Default::default(), amount: 0, nonce: 0 }, epoch: 0, kind: axiom_core_logic::types::LegKind::Send } /* KI#241 F-2: fixture origin, never verified here */ }, 0, &[3u8; 32], &[4u8; 32], &[],
+            false, false, false, None, &[5u8; 32], 0, 0, 0, 0, 0, axiom_core_logic::types::WalletFormat::CURRENT,
+        ).expect_err("the builder itself refuses a skeleton");
+        assert!(err.message.contains("skeleton"), "{}", err.message);
+    }
+
     fn cfg(k: usize) -> GenesisClaimConfig {
         let sk = SigningKey::from_bytes(&[7u8; 32]);
         let pk = sk.verifying_key().to_bytes();
@@ -912,6 +1104,12 @@ mod tests {
             })
             .collect();
         GenesisClaimConfig {
+            stake_claim_tier: 0,
+            declared_balance: 0,
+            declared_wall_clock_lock: 0,
+            declared_emission_claimed_epoch: 0,
+            declared_stake_floor_until: 0,
+            declared_wallet_format: axiom_core_logic::types::WalletFormat::CURRENT,
             private_key: sk.to_bytes().to_vec(),
             public_key: pk.to_vec(),
             // Real Standard-tier wallet_id (valid tier checksum) — genesis claim
@@ -1076,18 +1274,45 @@ mod tests {
         }
     }
 
+    /// The CL1 transaction carries the claim's REAL kind, for EVERY tier.
+    ///
+    /// ⚠ Replaces `cl1_tx_json_carries_is_genesis_claim_bool`, which asserted
+    /// `is_genesis_claim == true` for tier 0 ONLY — and so passed while the
+    /// (now deleted) `build_cl1_tx_json` HARDCODED that bool, which is precisely
+    /// how a browser tier-3 stake claim shipped describing itself as an ordinary
+    /// genesis claim and Core refused it with `GenesisClaimInvalidAmount`. A
+    /// guard that drives one tier cannot see a hardcode; this one drives all
+    /// three — through the MACHINE, reading the typed `RunCl1.transaction` the
+    /// driver hands Core (KI#242: no JSON hop left to lose the kind in).
     #[test]
-    fn cl1_tx_json_carries_is_genesis_claim_bool() {
-        let sk = SigningKey::from_bytes(&[7u8; 32]);
-        let pk = sk.verifying_key().to_bytes();
-        let addr = axiom_core_logic::wallet_id::generate_wallet_id("dev@axiom.internal", "42", &pk).unwrap();
-        let tx = crate::ump::build_genesis_claim_transaction(
-            &sk.to_bytes(), &pk, &addr, 1, "r", 1, 1, [0u8; 32],
-        )
-        .unwrap();
-        let json = build_cl1_tx_json(&tx).unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
-        assert_eq!(v.get("is_genesis_claim"), Some(&serde_json::Value::Bool(true)));
+    fn cl1_transaction_carries_the_claim_kind_for_every_tier() {
+        for (tier, want) in [(0u8, TxKind::GenesisClaim),
+                             (2, TxKind::ValidatorFoundationStakeClaim),
+                             (3, TxKind::ValidatorCommunityStakeClaim)] {
+            let mut c = cfg(3);
+            c.stake_claim_tier = tier;
+            let mut m = GenesisClaimMachine::new(c.clone());
+            let _ = m.step(None);
+            let _ = m.step(Some(IoResult::Now(99)));
+            match m.step(Some(IoResult::Random(vec![1u8; 8]))) {
+                StepResult::Yield(IoRequest::RunCl1 { transaction, current_state, .. }) => {
+                    assert_eq!(transaction.kind, want,
+                        "tier {tier}: the kind did not survive into CL1 — it read as {:?}. \
+                         Core prices a claim by its kind, so a degraded one is refused \
+                         (GenesisClaimInvalidAmount) or debited instead of credited.",
+                        transaction.kind);
+                    // The pre-state CL1 anchors on: the opening state, as
+                    // Core types (every §15 history term 0, current format).
+                    let st = current_state.expect("CL1 must run on the genesis pre-state");
+                    assert_eq!(st.state_id, transaction.consumed_state_id);
+                    assert_eq!(st.public_key, c.public_key);
+                    assert_eq!((st.balance, st.wallet_seq, st.hibernation_until, st.wall_clock_lock,
+                                st.emission_claimed_epoch, st.stake_floor_until), (0, 0, 0, 0, 0, 0));
+                    assert_eq!(st.wallet_format, axiom_core_logic::types::WalletFormat::CURRENT);
+                }
+                other => panic!("tier {tier}: expected RunCl1, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -1215,6 +1440,45 @@ mod tests {
                 assert_eq!(o.produced_state_id, vec![0xAB; 32]);
             }
             other => panic!("expected Done(registered), got {other:?}"),
+        }
+    }
+
+    /// fix-B open point (2026-10-02) — a tier-2/3 STAKE claim's register
+    /// declares, and its outcome reports, the hibernation the claim PRODUCED —
+    /// Core's `Transaction::produced_hibernation_until` (the stake lock window
+    /// from the claim's epoch) — exactly what the native `fund_genesis` stamps
+    /// before registering. A tier-0 airdrop declares 0. The wallet's pre-round
+    /// value (0) would never reproduce a stake claim's k-signed state_hash.
+    /// MUTATION: declare `0` (the old pre-round value) in the register ⇒ RED on
+    /// tiers 2 and 3; drop the outcome field's value ⇒ RED.
+    #[test]
+    fn stake_claim_register_declares_the_produced_hibernation() {
+        for tier in [0u8, 2, 3] {
+            let mut c = cfg(3);
+            c.stake_claim_tier = tier;
+            c.nabla_tcp_addresses = vec!["nabla-0:7300".to_string()];
+            let mut m = GenesisClaimMachine::new(c);
+            drive_to_final_rename(&mut m);
+            let want = m.tx.as_ref().unwrap().produced_hibernation_until();
+            assert_eq!(want == 0, tier == 0, "tier {tier}: Core's rule — only a stake claim hibernates");
+            let reg = match m.step(Some(IoResult::StorageRename(Ok(())))) {
+                StepResult::Yield(IoRequest::NablaTcp { payload, .. }) => {
+                    match ciborium::from_reader::<axiom_core_logic::nabla_wire::WireMessage, _>(payload.as_slice())
+                        .expect("typed register")
+                    {
+                        axiom_core_logic::nabla_wire::WireMessage::Register(r, _) => r,
+                        other => panic!("expected Register, got {other:?}"),
+                    }
+                }
+                other => panic!("tier {tier}: expected NablaTcp register, got {other:?}"),
+            };
+            assert_eq!(reg.declared_hibernation_until, want,
+                "tier {tier}: the register must declare the PRODUCED hibernation");
+            match m.step(Some(IoResult::NablaTcp(Err("refused".to_string())))) {
+                StepResult::Done(o) => assert_eq!(o.produced_hibernation_until, want,
+                    "tier {tier}: the outcome must carry it for commitGenesisFund"),
+                other => panic!("tier {tier}: expected Done, got {other:?}"),
+            }
         }
     }
 

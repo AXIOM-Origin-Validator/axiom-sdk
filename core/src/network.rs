@@ -156,8 +156,13 @@ pub fn genesis_anchor() -> GenesisAnchor {
 fn subpool_label(id: &SubPoolId) -> &'static str {
     match id {
         SubPoolId::Genesis      => "Genesis Validators (locked 3 years)",
-        SubPoolId::Bootstrap    => "Validator Bootstrap Reserve",
-        SubPoolId::Market       => "Market Allocation (F2H distribution)",
+        SubPoolId::Bootstrap    => "Validator Bootstrap Reserve (Community tier)",
+        // Carved from the Market Allocation category, not added to it — the
+        // two together restore the White Paper's 88,000,000
+        // (AXIOM_DESIGN_ValidatorJoin.md §2).
+        SubPoolId::FoundationBootstrap => "Foundation Bootstrap Reserve (Foundation seats)",
+        SubPoolId::ValidatorEmission => "Contribution Emission pool (validators + Nabla nodes)",
+        SubPoolId::Market       => "Market Allocation (open share, F2H distribution)",
         SubPoolId::Airdrop      => "Wallet-Based Distribution",
         SubPoolId::Developer    => "Developer Distribution",
         SubPoolId::Architecture => "Architecture Contributor Bonus",

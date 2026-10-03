@@ -1,6 +1,6 @@
 [package]
 name = "axiom-sdk-transports"
-description = "AXIOM SDK transport carriers (KIDDO/SMTP, HTTP /pop pull, future TCP-ANTIE etc.). See docs/AXIOM_DESIGN_TransportLayer.md"
+description = "AXIOM SDK transport carriers (KIDDO/SMTP, future TCP-ANTIE etc.). See docs/AXIOM_DESIGN_TransportLayer.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,11 +13,6 @@ path = "src/lib.rs"
 [dependencies]
 axiom-sdk-core = { path = "../core" }
 axiom-errors = { workspace = true, features = ["std"] }
-
-# Encoding for the inbound HTTP /pop response payloads.
-base64 = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 
 # Tracing-style logging via stderr.
 # (stdout is reserved for FFI on macOS — printing there breaks uniffi.)

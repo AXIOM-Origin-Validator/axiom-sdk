@@ -36,6 +36,29 @@ const RAW_CBOR_MESSAGE_TYPES: &[&str] = &[
 ///
 /// ANTIE hard-errors on mismatch (CLAUDE.md §13); the inner CBOR
 /// returned here goes straight to base64.
+/// Wait (bounded) for the wallet's outbox to drain before stopping a Kiddo
+/// carrier. The blocking ops (send/redeem/heal) never needed this — they poll
+/// for responses for minutes, giving the carrier ample ticks. The STEPWISE
+/// Ark legs (initiate/respond/finalize) write their .eml and return
+/// immediately, so `carrier.stop()` raced the carrier's first poll and the
+/// leg sat unshipped in outbox/new forever (live: the S1 WitnessRequest never
+/// reached the peer). 10s bound: a leg email to localhost FATMAMA ships in
+/// one tick; if SMTP is down we surface by timeout rather than hanging.
+fn drain_outbox_before_stop(outbox_dir: &str) {
+    let new_dir = format!("{}/new", outbox_dir);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let remaining = std::fs::read_dir(&new_dir)
+            .map(|d| d.count())
+            .unwrap_or(0);
+        if remaining == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!("[ark] WARNING: outbox {} did not drain within 10s — leg may be unshipped", new_dir);
+}
+
 fn wire_body_for_msg_type(msg_type: &str, inner_cbor: &[u8]) -> Vec<u8> {
     if RAW_CBOR_MESSAGE_TYPES.contains(&msg_type) {
         return inner_cbor.to_vec();
@@ -47,14 +70,24 @@ fn wire_body_for_msg_type(msg_type: &str, inner_cbor: &[u8]) -> Vec<u8> {
         .expect("UmpEnvelope CBOR encode (infallible on Vec)")
 }
 
+/// `OriginSettlement` → (`state`, `settles_in_secs`) for the Python dicts.
+fn origin_settlement_py(o: ::axiom_sdk_core::types::OriginSettlement) -> (&'static str, Option<u64>) {
+    ::axiom_sdk_core::types::origin_settlement_parts(o)
+}
+
+/// `"[<code>] <message>"` — the harness regexes key on it. `recovery` is NOT
+/// carried (plan A6): a `ScarSettling` refusal embeds its seconds in the
+/// message as `retry_after=<secs>` (`inherited_sweep::scar_settling_error`).
 fn to_py_err(e: SdkError) -> PyErr {
     PyRuntimeError::new_err(format!("[{:?}] {}", e.code, e.message))
 }
 
 // ── JSON ↔ Python helpers ───────────────────────────────────────
-// Protocol-opaque fields (last_receipt, fact_chain, nabla_hint,
-// clara_attestation) are stored as JSON bytes in the SDK but
-// exposed as native Python dicts/lists to PMC.
+// ~~Protocol-opaque fields (last_receipt, fact_chain, nabla_hint,
+// clara_attestation) are stored as JSON bytes in the SDK~~ — all four are
+// CBOR (KI#242 moved nabla_hint, 2026-10-02); they are exposed as native
+// Python dicts/lists to PMC. `py_to_json_bytes` remains only for
+// `finalize_send`'s legacy inputs (see there).
 
 fn py_to_json_bytes(py: Python<'_>, obj: &Bound<'_, pyo3::PyAny>) -> PyResult<Vec<u8>> {
     let json_mod = py.import("json")?;
@@ -87,13 +120,8 @@ fn py_to_bytes_loose(_py: Python<'_>, obj: &Bound<'_, pyo3::PyAny>) -> PyResult<
     ))
 }
 
-fn json_bytes_to_py(py: Python<'_>, data: &[u8]) -> PyResult<PyObject> {
-    let s = std::str::from_utf8(data)
-        .map_err(|e| PyRuntimeError::new_err(format!("invalid utf8: {}", e)))?;
-    let json_mod = py.import("json")?;
-    let obj = json_mod.call_method1("loads", (s,))?;
-    Ok(obj.into())
-}
+// (json_bytes_to_py — deleted 2026-10-02, KI#242: its last reader, the
+// `nabla_hint` getter, reads the CBOR `NablaHint` the SDK now stores.)
 
 // ── CBOR ↔ Python helpers ─────────────────────────────────────
 // fact_chain / last_receipt are stored as raw CBOR — preserves
@@ -214,6 +242,20 @@ fn py_to_cbor_value(py: Python<'_>, obj: &Bound<'_, pyo3::PyAny>) -> PyResult<ci
     Ok(Value::Null)
 }
 
+
+/// KI#151 (2026-09-12): a validator/signer id argument that is not a 64-hex
+/// 32-byte id is REFUSED with a ValueError naming the argument and the entry —
+/// it used to be silently dropped, so a caller passing names got an empty set
+/// and never knew (the soak's redeem-side avoid/overlap arguments were inert).
+fn ids_from_hex(field: &str, items: &[String]) -> PyResult<Vec<[u8; 32]>> {
+    items.iter().map(|s| {
+        hex::decode(s).ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!(
+                "{field}: {s:?} is not a 64-hex 32-byte validator id (names are not ids)")))
+    }).collect()
+}
+
 #[pyclass]
 struct App {
     dir: String,
@@ -251,6 +293,28 @@ struct Wallet {
 
 #[pymethods]
 impl Wallet {
+    #[staticmethod]
+    /// §6c — create a wallet whose Ed25519 key is a GIVEN 32-byte seed: the
+    /// validator's `config/ed25519.key`, so the stake wallet IS the certificate
+    /// key ("Nabla Ed25519 = Validator Ed25519 = Wallet PK"). A genesis-bonded
+    /// key opens at the ceremony-minted 1,000,000 AXC by derivation.
+    #[pyo3(signature = (name, email, wallet_key, wallets_dir, seed))]
+    fn create_from_seed(name: &str, email: &str, wallet_key: &str, wallets_dir: &str, seed: Vec<u8>) -> PyResult<Wallet> {
+        let seed_arr: [u8; 32] = seed.as_slice().try_into().map_err(|_| {
+            PyRuntimeError::new_err("create_from_seed: seed must be exactly 32 bytes")
+        })?;
+        let platform = DesktopPlatform::new();
+        let mut wallet_secret = [0u8; 32];
+        ::axiom_sdk_core::traits::Platform::random_bytes(&platform, &mut wallet_secret);
+        let w = ::axiom_sdk_core::Wallet::create_with_key(
+            name, email, wallet_key, wallets_dir, FsStorage::new(), platform,
+            &seed_arr, &wallet_secret,
+            ::axiom_core_logic::wallet_id::K_DEFAULT,
+            ::axiom_core_logic::wallet_id::PROOF_TYPE_DMAP,
+        ).map_err(to_py_err)?;
+        Ok(Wallet { inner: Some(w) })
+    }
+
     #[staticmethod]
     fn create(name: &str, email: &str, wallet_key: &str, wallets_dir: &str) -> PyResult<Wallet> {
         let storage = FsStorage::new();
@@ -418,6 +482,42 @@ impl Wallet {
         Ok(self.get_inner()?.balance())
     }
 
+    /// §5.2.2c — the wall-clock lock deadline (unix seconds), `0` when unlocked.
+    ///
+    /// The SECOND of the two deadlines a stake wallet carries; `hibernation_until`
+    /// is the first. Release needs NO notification and no protocol event: the
+    /// holder reads both off their own wallet, sees when each expires, and simply
+    /// attempts a transaction (the owner, 2026-09-05). Exposed here because the Rust
+    /// getter existed while no binding did, so a client could read the tick half
+    /// and not this one.
+    #[getter]
+    fn wall_clock_lock(&self) -> PyResult<u64> {
+        Ok(self.get_inner()?.wall_clock_lock())
+    }
+
+    /// §4.2a — the emission epoch this wallet last claimed its contribution share
+    /// for (0 = never); the sixth §15-anchored field.
+    fn emission_claimed_epoch(&self) -> PyResult<u64> {
+        Ok(self.get_inner()?.emission_claimed_epoch())
+    }
+
+    /// ValidatorJoin §6b.13 — the STAKE FLOOR on the wallet's current state (tick
+    /// value, unix-second encoding; 0 = none). While live, a debit may not take
+    /// the wallet below 500 AXC (`E_STAKE_FLOOR`). Display/harness only — the
+    /// control is Core's.
+    #[getter]
+    fn stake_floor_until(&self) -> PyResult<u64> {
+        Ok(self.get_inner()?.stake_floor_until())
+    }
+
+    /// §5.2.2c — the wallet's own hibernation deadline (unix seconds), `0` when
+    /// not hibernating. Pair it with `wall_clock_lock`: the wallet may send once
+    /// BOTH have passed.
+    #[getter]
+    fn hibernation_until(&self) -> PyResult<u64> {
+        Ok(self.get_inner()?.hibernation_until())
+    }
+
     /// Number of FACT-chain links missing a `nabla_confirmation` (scars).
     ///
     /// Wallet clients (including the soak harness) use this to decide when
@@ -428,6 +528,10 @@ impl Wallet {
     /// FACT compression is blocked while any link is scarred).
     #[getter]
     fn scar_count(&self) -> PyResult<u32> {
+        // ⚠ scar count: use 0 / NON-0 only. Never threshold — it plateaus
+        // (CLAUDE.md #14) and core/SDK disagree on fully-witnessed-but-
+        // unregistered links, so the same wallet reads 1 here and 0 from
+        // FactChain::scar_count(). Drive recovery off diagnose().
         Ok(axiom_sdk::heal::count_scars(self.get_inner()?))
     }
 
@@ -548,9 +652,7 @@ impl Wallet {
 
     #[setter]
     fn set_reactive_blacklist(&mut self, v: Vec<String>) -> PyResult<()> {
-        let bytes: Vec<[u8; 32]> = v.iter()
-            .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-            .collect();
+        let bytes: Vec<[u8; 32]> = ids_from_hex("v", &v)?;
         self.get_inner_mut()?.set_reactive_blacklist(bytes);
         Ok(())
     }
@@ -575,11 +677,10 @@ impl Wallet {
         poisoned_balance: Option<u64>,
         poisoned_wallet_seq: Option<u64>,
     ) -> PyResult<()> {
-        let committer_bytes: Option<Vec<[u8; 32]>> = committers.map(|cs| {
-            cs.iter()
-                .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-                .collect()
-        });
+        let committer_bytes: Option<Vec<[u8; 32]>> = match committers {
+            Some(cs) => Some(ids_from_hex("committers", &cs)?),
+            None => None,
+        };
         self.get_inner_mut()?.add_garbage_state(
             state_id, committer_bytes, poisoned_balance, poisoned_wallet_seq,
         );
@@ -671,8 +772,8 @@ impl Wallet {
         Ok(())
     }
 
-    // ── JSON-opaque fields: last_receipt, fact_chain, nabla_hint,
-    //    clara_attestation — Python dict ↔ JSON bytes ────────────
+    // ── Protocol-opaque fields: last_receipt, fact_chain, nabla_hint,
+    //    clara_attestation — Python dict ↔ CBOR bytes (~~JSON bytes~~, KI#242) ──
 
     #[getter]
     fn last_receipt(&self, py: Python<'_>) -> PyResult<Option<PyObject>> {
@@ -920,10 +1021,18 @@ impl Wallet {
             .map_err(|e| PyRuntimeError::new_err(e.message))
     }
 
+    // CBOR of the Core `NablaHint` (KI#242, 2026-10-02) — the format the SDK's
+    // register writes and `send.rs::build_witness_payload_cbor_v3` reads. Was
+    // JSON on both sides here while the payload reader moved to CBOR.
     #[getter]
     fn nabla_hint(&self, py: Python<'_>) -> PyResult<Option<PyObject>> {
         match self.get_inner()?.nabla_hint() {
-            Some(data) => Ok(Some(json_bytes_to_py(py, data)?)),
+            Some(data) => {
+                let val: ciborium::Value = ciborium::from_reader(data).map_err(|e| {
+                    PyRuntimeError::new_err(format!("nabla_hint cbor decode: {e}"))
+                })?;
+                Ok(Some(cbor_value_to_py(py, &val)?))
+            }
             None => Ok(None),
         }
     }
@@ -931,17 +1040,34 @@ impl Wallet {
     #[setter]
     fn set_nabla_hint(&mut self, py: Python<'_>, v: Option<Bound<'_, pyo3::PyAny>>) -> PyResult<()> {
         let bytes = match v {
-            Some(ref obj) if !obj.is_none() => Some(py_to_json_bytes(py, obj)?),
+            Some(ref obj) if !obj.is_none() => Some(py_to_cbor_bytes(py, obj)?),
             _ => None,
         };
         self.get_inner_mut()?.set_nabla_hint(bytes);
         Ok(())
     }
 
+    // CBOR, not JSON (2026-08-02): the KI#45 CLARA rebuild (`6a613301`,
+    // heal.rs "Re-encode the body as CBOR bytes for storage") stores the
+    // attestation as CBOR — the JSON decode here then crashed
+    // `invalid utf8` on EVERY wallet-open after a wallet's first CLARA
+    // heal (first full soak post-rebuild found it: 636 harness failures
+    // in 2h). CBOR end-to-end is the rule; no JSON fallback — a decode
+    // failure is an error, not a compatibility case.
+    // KI#256 (2026-10-02): the stored value is the typed `ClaraAttestation`
+    // (no longer the whole `RegisterClaraResponse` body), so this dict has the
+    // attestation's own keys (`wallet_pk`, `healed_to_state_id`, …). A dict set
+    // through the setter below must keep that shape, or the SDK's ONE reader
+    // (`send::decode_stored_clara_attestation`) reads it as `None`.
     #[getter]
     fn active_clara_attestation(&self, py: Python<'_>) -> PyResult<Option<PyObject>> {
         match self.get_inner()?.clara_attestation() {
-            Some(data) => Ok(Some(json_bytes_to_py(py, data)?)),
+            Some(data) => {
+                let val: ciborium::Value = ciborium::from_reader(data).map_err(|e| {
+                    PyRuntimeError::new_err(format!("clara_attestation cbor decode: {e}"))
+                })?;
+                Ok(Some(cbor_value_to_py(py, &val)?))
+            }
             None => Ok(None),
         }
     }
@@ -949,7 +1075,7 @@ impl Wallet {
     #[setter]
     fn set_active_clara_attestation(&mut self, py: Python<'_>, v: Option<Bound<'_, pyo3::PyAny>>) -> PyResult<()> {
         let bytes = match v {
-            Some(ref obj) if !obj.is_none() => Some(py_to_json_bytes(py, obj)?),
+            Some(ref obj) if !obj.is_none() => Some(py_to_cbor_bytes(py, obj)?),
             _ => None,
         };
         self.get_inner_mut()?.set_clara_attestation(bytes);
@@ -1152,6 +1278,7 @@ impl Wallet {
             ::axiom_sdk::nabla::RegistrationStatus::Confirmed => "confirmed".to_string(),
             ::axiom_sdk::nabla::RegistrationStatus::Pending(_) => "pending".to_string(),
             ::axiom_sdk::nabla::RegistrationStatus::Skipped => "skipped".to_string(),
+            ::axiom_sdk::nabla::RegistrationStatus::Refused(_) => "refused".to_string(),
         })
     }
 
@@ -1240,6 +1367,12 @@ impl Wallet {
     }
 
     /// Update wallet state after a successful k-witness send.
+    ///
+    /// ⚠ NOT moved by KI#242 (2026-10-02, out of W3 scope — sdk-core
+    /// `finalize_send`'s owner): `last_receipt` / `fact_chain` arrive as dicts
+    /// and are stored as JSON bytes, while every reader of those two wallet
+    /// fields decodes CBOR. A caller that passes them would store values no
+    /// reader can decode.
     #[pyo3(signature = (produced_state_id, new_balance, new_wallet_seq, last_receipt=None, fact_chain=None))]
     fn finalize_send(
         &mut self,
@@ -1271,7 +1404,7 @@ impl Wallet {
     /// `validators`: list of (id, email) tuples
     /// `prev_validator_ids`: list of validator IDs from last receipt (empty for genesis)
     /// Returns dict with {txid, new_balance}
-    #[pyo3(signature = (to, amount, maildir_path, from_email, validators, prev_validator_ids=vec![], blacklist=vec![], overlapped_signatures=vec![], declared_balance=0, prev_receipts=vec![], fact_chain=None, nabla_hint=None, clara_attestation=None, reference="sdk".to_string(), smtp_host="127.0.0.1".to_string(), smtp_port=2525, k=3, nabla_addresses=vec![], allow_undersized=false, message=None, retain=false, pq=false, poll_timeout_secs=60))]
+    #[pyo3(signature = (to, amount, maildir_path, from_email, validators, prev_validator_ids=vec![], blacklist=vec![], overlapped_signatures=vec![], declared_balance=0, prev_receipts=vec![], fact_chain=None, nabla_hint=None, clara_attestation=None, reference="sdk".to_string(), k=3, nabla_addresses=vec![], allow_undersized=false, message=None, retain=false, pq=false, poll_timeout_secs=None, receiver_address=None))]
     #[allow(clippy::too_many_arguments)]
     fn send(
         &mut self,
@@ -1290,52 +1423,48 @@ impl Wallet {
         nabla_hint: Option<Bound<'_, pyo3::PyAny>>,
         clara_attestation: Option<Bound<'_, pyo3::PyAny>>,
         reference: String,
-        smtp_host: String,
-        smtp_port: u16,
         k: usize,
         nabla_addresses: Vec<String>,
         allow_undersized: bool,
         message: Option<Vec<u8>>,
         retain: bool,
         pq: bool,
-        poll_timeout_secs: u64,
+        poll_timeout_secs: Option<u64>,
+        // YP §16.14.11 delivery override — the RECEIVER's published delivery
+        // address, used verbatim when present. Added so the soak harness can
+        // exercise cross-site delivery (AXIOM_YPX-019 §5.2): without it every
+        // transaction falls back to the email inside receiver_wallet_id, so the
+        // cross-site branch can never be reached from a test.
+        // None keeps the pre-existing fallback exactly — existing callers are
+        // unaffected.
+        receiver_address: Option<String>,
     ) -> PyResult<PyObject> {
         let fc_bytes = match fact_chain {
-            Some(ref obj) if !obj.is_none() => Some(py_to_json_bytes(py, obj)?),
+            Some(ref obj) if !obj.is_none() => Some(py_to_cbor_bytes(py, obj)?),
             _ => None,
         };
         let nh_bytes = match nabla_hint {
-            Some(ref obj) if !obj.is_none() => Some(py_to_json_bytes(py, obj)?),
+            Some(ref obj) if !obj.is_none() => Some(py_to_cbor_bytes(py, obj)?),
             _ => None,
         };
         let ca_bytes = match clara_attestation {
-            Some(ref obj) if !obj.is_none() => Some(py_to_json_bytes(py, obj)?),
+            Some(ref obj) if !obj.is_none() => Some(py_to_cbor_bytes(py, obj)?),
             _ => None,
         };
 
-        let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-            smtp_host,
-            smtp_port,
-            smtp_timeout: 30,
-        };
-        let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
 
         // Convert Python-passed hex strings to [u8;32] for the
         // validator_id-keyed S-ABR overlap selection. Validators
         // tuple acquires a default fee_rate_bps=0 (Python harness
         // doesn't surface fee yet; soak doesn't pay fees).
         let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
-            .filter_map(|(id_hex, email)| {
-                let bytes: [u8; 32] = hex::decode(&id_hex).ok()?.try_into().ok()?;
-                Some((bytes, email, 0u32))
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
             })
-            .collect();
-        let prev_validator_ids: Vec<[u8; 32]> = prev_validator_ids.iter()
-            .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-            .collect();
-        let blacklist: Vec<[u8; 32]> = blacklist.iter()
-            .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
+        let prev_validator_ids: Vec<[u8; 32]> = ids_from_hex("prev_validator_ids", &prev_validator_ids)?;
+        let blacklist: Vec<[u8; 32]> = ids_from_hex("blacklist", &blacklist)?;
 
         let config = ::axiom_sdk::send::SendConfig {
             from_email,
@@ -1352,21 +1481,22 @@ impl Wallet {
             reference,
             k,
             poll_interval_ms: 200,
-            poll_timeout_secs,
+            poll_timeout_secs: ::axiom_sdk::runtime::resolve_poll_timeout_secs(poll_timeout_secs),
             nabla_addresses,
-            // YP §16.14.11 delivery override — Python binding doesn't
-            // expose this yet (PMC + soak don't use the contact-routing
-            // path). Add as a pyo3 arg + thread through if needed.
-            receiver_address: None,
+            // YP §16.14.11 delivery override, now exposed to Python so the
+            // soak can drive cross-site delivery. None => unchanged fallback.
+            receiver_address,
             allow_undersized,
         };
 
-        // Per the SDK ↔ transport contract: SDK writes outbox; the
-        // KIDDO carrier ships SMTP. We wrap the call: spawn the carrier,
-        // run the protocol op (which writes outbox + polls inbox),
-        // then stop the carrier.
-        let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
-        let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
+        // Per the SDK ↔ transport contract (sdk/client/src/outbox.rs): the SDK
+        // WRITES THE OUTBOX AND STOPS. It opens no network connection.
+        //
+        // ⚠ This used to spawn a KIDDO SMTP carrier here, which broke that
+        // contract in the SDK's own binding — KIDDO is the MAC CLIENT's shipper
+        // and is not protocol. Design ruling, 2026-08-21: "Why sdk has smtp! It is
+        // forbidden!" Shipping belongs to whoever owns the wallet directory:
+        // FATMAMA collects the outbox locally, the soak ships it for real email.
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
         // `retain` => bank-grade send_retained (persists the Send Proof bundle to
         // {wallet_dir}/send_proofs/{txid}.cbor); `pq` upgrades that to the
@@ -1385,9 +1515,103 @@ impl Wallet {
                 self.get_inner_mut()?, to, amount, &nabla, &config,
             )
         };
-        carrier.stop();
         let result = result.map_err(to_py_err)?;
 
+        let dict = PyDict::new(py);
+        dict.set_item("txid", &result.txid)?;
+        dict.set_item("new_balance", result.new_balance)?;
+        dict.set_item("cheques_written", result.cheques_written)?;
+        dict.set_item("registration", &result.registration)?;
+        Ok(dict.into())
+    }
+
+    /// The cheque id of an outstanding interrupted redeem, or None.
+    ///
+    /// While this is set, `send()` refuses and `redeem()` accepts ONLY this
+    /// cheque — the retry IS the recovery (YP-SDK §4.6a). An app surfaces this
+    /// so the user retries the right cheque instead of guessing.
+    fn pending_redeem_cheque_id(&self) -> PyResult<Option<String>> {
+        Ok(::axiom_sdk::redeem::pending_redeem_cheque_id(self.get_inner()?))
+    }
+
+    /// Abandon an outstanding interrupted redeem (§14 — client-initiated, the
+    /// SDK never does this on its own).
+    ///
+    /// ⚠ The guard must not become a terminal state: a wallet is unrecoverable
+    /// ONLY if BANNED. Sends have had `discard_pending_round` all along; this
+    /// is the redeem twin. The cheque stays redeemable — what is discarded is
+    /// the bookkeeping that lets the retry ADOPT a committed round, so offer it
+    /// only after the retry has genuinely failed.
+    fn discard_pending_redeem(&mut self) -> PyResult<()> {
+        ::axiom_sdk::redeem::discard_pending_redeem(self.get_inner()?);
+        Ok(())
+    }
+
+    /// Resume an interrupted witness round (KI#111): sweep the maildir for
+    /// witness responses that arrived after the client gave up, then continue
+    /// the remaining hops with the SAME tx — the sigs already collected stay
+    /// valid. Mirrors the FFI wrapper; recipient/amount/k come from the
+    /// persisted round in {wallet_dir}/pending_round/current.cbor.
+    ///
+    /// CLIENT-INITIATED by design (CLAUDE.md §14 — the SDK never fires this
+    /// autonomously). The caller decides when: the soak calls it at the start
+    /// of each op when a pending round file exists, which is the same shape
+    /// §17.9.4.3 mandates for pending registrations.
+    ///
+    /// Errors with WalletStateStale if the wallet moved since the interruption
+    /// (the round is discarded — nothing from it was committed locally).
+    /// Returns dict with {txid, new_balance, cheques_written, registration}.
+    #[pyo3(signature = (maildir_path, from_email, nabla_addresses=vec![], poll_timeout_secs=None))]
+    fn resume_send(
+        &mut self,
+        py: Python<'_>,
+        maildir_path: String,
+        from_email: String,
+        nabla_addresses: Vec<String>,
+        poll_timeout_secs: Option<u64>,
+    ) -> PyResult<PyObject> {
+        let (prev_validator_ids, blacklist, prev_receipts, declared_balance,
+             fc_bytes, nh_bytes, ca_bytes) = {
+            let g = self.get_inner_mut()?;
+            let prev_validator_ids: Vec<[u8; 32]> = g.extract_last_validator_ids();
+            let mut blacklist: Vec<[u8; 32]> = g.poisoned_committers().to_vec();
+            for vid in g.reactive_blacklist() {
+                if !blacklist.contains(vid) {
+                    blacklist.push(*vid);
+                }
+            }
+            let prev_receipts: Vec<Vec<u8>> = g.last_receipt()
+                .map(|r| vec![r.to_vec()])
+                .unwrap_or_default();
+            (prev_validator_ids, blacklist, prev_receipts, g.balance(),
+             g.fact_chain().map(|b| b.to_vec()),
+             g.nabla_hint().map(|b| b.to_vec()),
+             g.clara_attestation().map(|b| b.to_vec()))
+        };
+        let config = ::axiom_sdk::send::SendConfig {
+            from_email,
+            maildir_path,
+            validators: Vec::new(),          // held by the persisted round
+            prev_validator_ids,
+            blacklist,
+            overlapped_signatures: Vec::new(),
+            declared_balance,
+            prev_receipts,
+            fact_chain: fc_bytes,
+            nabla_hint: nh_bytes,
+            clara_attestation: ca_bytes,
+            reference: String::new(),        // restored from the round
+            k: 3,
+            poll_interval_ms: 200,
+            poll_timeout_secs: ::axiom_sdk::runtime::resolve_poll_timeout_secs(poll_timeout_secs),
+            nabla_addresses,
+            receiver_address: None,          // restored from the round
+            allow_undersized: false,
+        };
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let result = ::axiom_sdk::send::resume_send(
+            self.get_inner_mut()?, &nabla, &config,
+        ).map_err(to_py_err)?;
         let dict = PyDict::new(py);
         dict.set_item("txid", &result.txid)?;
         dict.set_item("new_balance", result.new_balance)?;
@@ -1401,7 +1625,7 @@ impl Wallet {
     /// come from the persisted pending record (see pending_scar_send);
     /// the wallet-context args mirror send()'s.
     /// Returns dict with {txid, new_balance, cheques_written, registration}.
-    #[pyo3(signature = (passcode, maildir_path, from_email, validators, prev_validator_ids=vec![], blacklist=vec![], overlapped_signatures=vec![], declared_balance=0, prev_receipts=vec![], fact_chain=None, nabla_hint=None, clara_attestation=None, smtp_host="127.0.0.1".to_string(), smtp_port=2525, k=3, nabla_addresses=vec![], allow_undersized=false, poll_timeout_secs=60))]
+    #[pyo3(signature = (passcode, maildir_path, from_email, validators, prev_validator_ids=vec![], blacklist=vec![], overlapped_signatures=vec![], declared_balance=0, prev_receipts=vec![], fact_chain=None, nabla_hint=None, clara_attestation=None, k=3, nabla_addresses=vec![], allow_undersized=false, poll_timeout_secs=None))]
     #[allow(clippy::too_many_arguments)]
     fn send_with_scar_passcode(
         &mut self,
@@ -1418,45 +1642,33 @@ impl Wallet {
         fact_chain: Option<Bound<'_, pyo3::PyAny>>,
         nabla_hint: Option<Bound<'_, pyo3::PyAny>>,
         clara_attestation: Option<Bound<'_, pyo3::PyAny>>,
-        smtp_host: String,
-        smtp_port: u16,
         k: usize,
         nabla_addresses: Vec<String>,
         allow_undersized: bool,
-        poll_timeout_secs: u64,
+        poll_timeout_secs: Option<u64>,
     ) -> PyResult<PyObject> {
         let fc_bytes = match fact_chain {
-            Some(ref obj) if !obj.is_none() => Some(py_to_json_bytes(py, obj)?),
+            Some(ref obj) if !obj.is_none() => Some(py_to_cbor_bytes(py, obj)?),
             _ => None,
         };
         let nh_bytes = match nabla_hint {
-            Some(ref obj) if !obj.is_none() => Some(py_to_json_bytes(py, obj)?),
+            Some(ref obj) if !obj.is_none() => Some(py_to_cbor_bytes(py, obj)?),
             _ => None,
         };
         let ca_bytes = match clara_attestation {
-            Some(ref obj) if !obj.is_none() => Some(py_to_json_bytes(py, obj)?),
+            Some(ref obj) if !obj.is_none() => Some(py_to_cbor_bytes(py, obj)?),
             _ => None,
         };
 
-        let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-            smtp_host,
-            smtp_port,
-            smtp_timeout: 30,
-        };
-        let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
 
         let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
-            .filter_map(|(id_hex, email)| {
-                let bytes: [u8; 32] = hex::decode(&id_hex).ok()?.try_into().ok()?;
-                Some((bytes, email, 0u32))
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
             })
-            .collect();
-        let prev_validator_ids: Vec<[u8; 32]> = prev_validator_ids.iter()
-            .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-            .collect();
-        let blacklist: Vec<[u8; 32]> = blacklist.iter()
-            .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
+        let prev_validator_ids: Vec<[u8; 32]> = ids_from_hex("prev_validator_ids", &prev_validator_ids)?;
+        let blacklist: Vec<[u8; 32]> = ids_from_hex("blacklist", &blacklist)?;
 
         let config = ::axiom_sdk::send::SendConfig {
             from_email,
@@ -1475,19 +1687,17 @@ impl Wallet {
             reference: String::new(),
             k,
             poll_interval_ms: 200,
-            poll_timeout_secs,
+            poll_timeout_secs: ::axiom_sdk::runtime::resolve_poll_timeout_secs(poll_timeout_secs),
             nabla_addresses,
             receiver_address: None,
             allow_undersized,
         };
 
         let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
-        let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
         let result = ::axiom_sdk::send::send_with_scar_passcode(
             self.get_inner_mut()?, &nabla, &config, passcode,
         );
-        carrier.stop();
         let result = result.map_err(to_py_err)?;
 
         let dict = PyDict::new(py);
@@ -1510,7 +1720,7 @@ impl Wallet {
     /// fails with E_TXID_ATTESTATION_MISSING because query_nabla_txid
     /// finds no record. Note: TCP ports — distinct from Nabla's HTTP
     /// listener ports.
-    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], amount=10_000_000_000, reference="sdk".to_string(), smtp_host="127.0.0.1".to_string(), smtp_port=2525))]
+    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], amount=10_000_000_000, reference="sdk".to_string(), receiver_address=None))]
     fn fund(
         &mut self,
         maildir_path: String,
@@ -1519,39 +1729,38 @@ impl Wallet {
         nabla_tcp_addresses: Vec<String>,
         amount: u64,
         reference: String,
-        smtp_host: String,
-        smtp_port: u16,
+        // The wallet's OWN published delivery address. Genesis is a self-send,
+        // so this routes the wallet's genesis cheque to its homebase — which is
+        // how funding exercises cross-site delivery. None = unchanged.
+        receiver_address: Option<String>,
     ) -> PyResult<PyObject> {
-        let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-            smtp_host,
-            smtp_port,
-            smtp_timeout: 30,
-        };
-        let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
 
         let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
-            .filter_map(|(id_hex, email)| {
-                let bytes: [u8; 32] = hex::decode(&id_hex).ok()?.try_into().ok()?;
-                Some((bytes, email, 0u32))
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
             })
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
 
         let config = ::axiom_sdk::send::FundConfig {
+            // §17.11 genesis airdrop — not a validator stake claim (§5.2.3).
+            stake_claim_tier: 0,
+            // Airdrop, not a subsidy claim — no certificate to present.
+            claimant_vbc: None,
             from_email,
             maildir_path,
             validators,
             amount,
             reference,
             nabla_tcp_addresses,
+            receiver_address,
         };
 
         let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
-        let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
         let result = ::axiom_sdk::send::fund_genesis(
             self.get_inner_mut()?, &nabla, &config,
         );
-        carrier.stop();
         let result = result.map_err(to_py_err)?;
 
         Python::with_gil(|py| {
@@ -1567,7 +1776,7 @@ impl Wallet {
     ///
     /// One call: wallet comes out with balance > 0, receipt, fact_chain.
     /// Returns dict with {txid, new_balance}.
-    #[pyo3(signature = (maildir_path, from_email, validators, nabla_addresses=vec![], amount=10_000_000_000, smtp_host="127.0.0.1".to_string(), smtp_port=2525))]
+    #[pyo3(signature = (maildir_path, from_email, validators, nabla_addresses=vec![], amount=10_000_000_000))]
     fn fund_full(
         &mut self,
         maildir_path: String,
@@ -1575,23 +1784,15 @@ impl Wallet {
         validators: Vec<(String, String)>,
         nabla_addresses: Vec<String>,
         amount: u64,
-        smtp_host: String,
-        smtp_port: u16,
     ) -> PyResult<PyObject> {
-        let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-            smtp_host,
-            smtp_port,
-            smtp_timeout: 30,
-        };
-        let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
 
         let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
-            .filter_map(|(id_hex, email)| {
-                let bytes: [u8; 32] = hex::decode(&id_hex).ok()?.try_into().ok()?;
-                Some((bytes, email, 0u32))
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
             })
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
 
         let config = ::axiom_sdk::send::FundFullConfig {
             from_email,
@@ -1602,11 +1803,9 @@ impl Wallet {
         };
 
         let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
-        let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
         let result = ::axiom_sdk::send::fund_full(
             self.get_inner_mut()?, &nabla, &config,
         );
-        carrier.stop();
         let result = result.map_err(to_py_err)?;
 
         Python::with_gil(|py| {
@@ -1628,7 +1827,14 @@ impl Wallet {
     /// `redeem(pending_cheque_id, …)` call (2-step), exactly like any
     /// inbound payment. De-orchestrated 2026-06-25 so the SDK has no
     /// genesis special case (see docs/AXIOM_DESIGN_SelfTransactions.md).
-    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], amount=10_000_000_000, reference="GENESIS".to_string(), smtp_host="127.0.0.1".to_string(), smtp_port=2525))]
+    ///
+    /// ╔═ BOOTSTRAP SUBSIDY — REMOVE WHEN POOLS DRAIN ═══════════════╗
+    /// `stake_claim_tier` defaults to 0 (the genesis airdrop). Pass 2 or 3 to
+    /// make a validator-join stake claim instead (§5.2.3). Same orchestration —
+    /// only the signing bind, the tx discriminant and the amount differ, and
+    /// the caller supplies the amount.
+    /// ╚═════════════════════════════════════════════════════════════╝
+    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], amount=10_000_000_000, reference="GENESIS".to_string(), stake_claim_tier=0, claimant_vbc_cbor=None))]
     fn claim_genesis_full(
         &mut self,
         maildir_path: String,
@@ -1637,39 +1843,49 @@ impl Wallet {
         nabla_tcp_addresses: Vec<String>,
         amount: u64,
         reference: String,
-        smtp_host: String,
-        smtp_port: u16,
+        stake_claim_tier: u8,
+        // §5.2.2b — the claimant's PROVISIONAL certificate, CBOR-encoded as
+        // returned by `request_vbc`. REQUIRED on tier 2/3; Core refuses the
+        // claim without it (E_VALIDATOR_JOIN_NO_PROVISIONAL_VBC).
+        claimant_vbc_cbor: Option<Vec<u8>>,
     ) -> PyResult<PyObject> {
-        let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-            smtp_host,
-            smtp_port,
-            smtp_timeout: 30,
-        };
-        let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
 
         let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
-            .filter_map(|(id_hex, email)| {
-                let bytes: [u8; 32] = hex::decode(&id_hex).ok()?.try_into().ok()?;
-                Some((bytes, email, 0u32))
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
             })
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
 
         let config = ::axiom_sdk::send::FundConfig {
+            // §17.11 genesis airdrop — not a validator stake claim (§5.2.3).
+            stake_claim_tier,
+            claimant_vbc: match claimant_vbc_cbor {
+                None => None,
+                Some(bytes) => Some(
+                    ciborium::from_reader(bytes.as_slice()).map_err(|e| {
+                        to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
+                            ::axiom_sdk_core::errors::ErrorCode::InternalError,
+                            format!("claimant_vbc_cbor did not decode: {e}"),
+                        ))
+                    })?,
+                ),
+            },
             from_email,
             maildir_path,
             validators,
             amount,
             reference,
             nabla_tcp_addresses,
+            // fund_full is the local flow — no delivery override.
+            receiver_address: None,
         };
 
         let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
-        let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
         let result = ::axiom_sdk::send::claim_genesis_full(
             self.get_inner_mut()?, &nabla, &config,
         );
-        carrier.stop();
         let result = result.map_err(to_py_err)?;
 
         Python::with_gil(|py| {
@@ -1696,7 +1912,7 @@ impl Wallet {
     /// /query-txid + /register-cheque-claim + §4.6 verify + the
     /// /register confirmation. Required so the SDK can find the
     /// txid attestation Lambda demands at CL5.
-    #[pyo3(signature = (cheque_id, maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![], prev_validator_ids=vec![], cheque_signer_ids=vec![], blacklist=vec![], receiver_fact_chain=None, k=3, smtp_host="127.0.0.1".to_string(), smtp_port=2525, poll_timeout_secs=60))]
+    #[pyo3(signature = (cheque_id, maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![], prev_validator_ids=vec![], cheque_signer_ids=vec![], blacklist=vec![], receiver_fact_chain=None, k=3, poll_timeout_secs=None))]
     #[allow(clippy::too_many_arguments)]
     fn redeem(
         &mut self,
@@ -1712,38 +1928,24 @@ impl Wallet {
         blacklist: Vec<String>,
         receiver_fact_chain: Option<Bound<'_, pyo3::PyAny>>,
         k: usize,
-        smtp_host: String,
-        smtp_port: u16,
-        poll_timeout_secs: u64,
+        poll_timeout_secs: Option<u64>,
     ) -> PyResult<PyObject> {
         let rfc_bytes = match receiver_fact_chain {
             Some(ref obj) if !obj.is_none() => Some(py_to_cbor_bytes(py, obj)?),
             _ => None,
         };
 
-        let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-            smtp_host,
-            smtp_port,
-            smtp_timeout: 30,
-        };
-        let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
 
         let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
-            .filter_map(|(id_hex, email)| {
-                let bytes: [u8; 32] = hex::decode(&id_hex).ok()?.try_into().ok()?;
-                Some((bytes, email, 0u32))
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
             })
-            .collect();
-        let prev_validator_ids: Vec<[u8; 32]> = prev_validator_ids.iter()
-            .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-            .collect();
-        let cheque_signer_ids: Vec<[u8; 32]> = cheque_signer_ids.iter()
-            .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-            .collect();
-        let blacklist: Vec<[u8; 32]> = blacklist.iter()
-            .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
+        let prev_validator_ids: Vec<[u8; 32]> = ids_from_hex("prev_validator_ids", &prev_validator_ids)?;
+        let cheque_signer_ids: Vec<[u8; 32]> = ids_from_hex("cheque_signer_ids", &cheque_signer_ids)?;
+        let blacklist: Vec<[u8; 32]> = ids_from_hex("blacklist", &blacklist)?;
 
         let config = ::axiom_sdk::redeem::RedeemConfig {
             from_email,
@@ -1757,16 +1959,14 @@ impl Wallet {
             receiver_fact_chain: rfc_bytes,
             k,
             poll_interval_ms: 200,
-            poll_timeout_secs,
+            poll_timeout_secs: ::axiom_sdk::runtime::resolve_poll_timeout_secs(poll_timeout_secs),
             acceptance: ::axiom_sdk_core::types::ChequeAcceptance::RequireConfirmed,
         };
 
         let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
-        let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
         let result = ::axiom_sdk::redeem::redeem(
             self.get_inner_mut()?, cheque_id, &nabla, &config,
         );
-        carrier.stop();
         let result = result.map_err(to_py_err)?;
 
         let dict = PyDict::new(py);
@@ -1778,7 +1978,390 @@ impl Wallet {
             ::axiom_sdk_core::types::FactState::Scarred => "scarred",
         };
         dict.set_item("fact_state", fact_state_str)?;
+        // ForkSettlement §4 (R3) — informational settle report (RULE 5B: the
+        // harness/app decides whether to wait; the SDK never does).
+        let (os, secs) = origin_settlement_py(result.origin_settlement);
+        dict.set_item("origin_settlement", os)?;
+        dict.set_item("settles_in_secs", secs)?;
+        // Fork Settlement W7e — the register ack's provenance ("held" →
+        // diagnose() offers the burn; never auto-burned, RULE 5B).
+        let (prov, held) = ::axiom_sdk_core::types::provenance_parts(result.provenance.as_ref());
+        dict.set_item("provenance", prov)?;
+        dict.set_item("held_cheques", held)?;
         Ok(dict.into())
+    }
+
+    /// ForkSettlement §4 (plan A3) — READ-ONLY pre-redeem query: the settle
+    /// state of a pending cheque's ORIGIN (best of 3 Nabla nodes, R21).
+    /// Returns `{"origin_settlement": "settled"|"settling"|"unvouched"|"held"|
+    /// "not_queried", "settles_in_secs": int|None}`. Registers nothing.
+    fn cheque_origin_settlement(&self, py: Python<'_>, cheque_id: &str) -> PyResult<PyObject> {
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let o = ::axiom_sdk::redeem::cheque_origin_settlement(self.get_inner()?, &nabla, cheque_id)
+            .map_err(to_py_err)?;
+        let (os, secs) = origin_settlement_py(o);
+        let dict = PyDict::new(py);
+        dict.set_item("origin_settlement", os)?;
+        dict.set_item("settles_in_secs", secs)?;
+        Ok(dict.into())
+    }
+
+    /// Ark leg S1 (YPX-010 §11.2): initiate an offline ⟠→⟠ trade — build +
+    /// sign the k=0 trade tx, CL1 self-check, ship the WitnessRequest to the
+    /// peer's maildir, persist the pending-trade record. Returns
+    /// {request_id, amount}.
+    #[pyo3(signature = (to, amount, maildir_path, from_email, peer_email, reference="ark trade".to_string()))]
+    #[allow(clippy::too_many_arguments)]
+    fn ark_trade_initiate(
+        &mut self,
+        py: Python<'_>,
+        to: String,
+        amount: u64,
+        maildir_path: String,
+        from_email: String,
+        peer_email: String,
+        reference: String,
+    ) -> PyResult<PyObject> {
+        let config = ::axiom_sdk::ark_trade::ArkTradeConfig {
+            from_email, peer_email, maildir_path, reference,
+            accept_yellow: true, accept_red: false,
+        };
+        let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
+        let result = ::axiom_sdk::ark_trade::ark_trade_initiate(
+            self.get_inner_mut()?, &to, amount, &config,
+        );
+        drain_outbox_before_stop(&outbox_dir);
+        let result = result.map_err(to_py_err)?;
+        let dict = PyDict::new(py);
+        dict.set_item("request_id", &result.request_id)?;
+        dict.set_item("amount", result.amount)?;
+        Ok(dict.into())
+    }
+
+    /// Ark leg R2 (§11.6): scan the maildir for incoming S1 trades, run the
+    /// receiver-as-witness Core check + the receiver-computed CI, and reply
+    /// R2 on accept. RED is never auto-accepted; YELLOW only when
+    /// accept_yellow. Returns a list of
+    /// {request_id, txid, ci, accepted, rejection}.
+    #[pyo3(signature = (maildir_path, from_email, accept_yellow=true, accept_red=false))]
+    fn ark_trade_respond(
+        &mut self,
+        py: Python<'_>,
+        maildir_path: String,
+        from_email: String,
+        accept_yellow: bool,
+        accept_red: bool,
+    ) -> PyResult<PyObject> {
+        let config = ::axiom_sdk::ark_trade::ArkTradeConfig {
+            from_email, peer_email: String::new(), maildir_path,
+            reference: String::new(), accept_yellow, accept_red,
+        };
+        let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
+        let result = ::axiom_sdk::ark_trade::ark_trade_respond(self.get_inner_mut()?, &config);
+        drain_outbox_before_stop(&outbox_dir);
+        let outcomes = result.map_err(to_py_err)?;
+        let list = pyo3::types::PyList::empty(py);
+        for o in outcomes {
+            let dict = PyDict::new(py);
+            dict.set_item("request_id", &o.request_id)?;
+            dict.set_item("txid", hex::encode(o.txid))?;
+            dict.set_item("ci", format!("{:?}", o.ci_status).to_lowercase())?;
+            dict.set_item("accepted", o.accepted)?;
+            dict.set_item("rejection", o.rejection)?;
+            list.append(dict)?;
+        }
+        Ok(list.into())
+    }
+
+    /// Ark leg S3 (§11.2.1): scan for R2 witness responses, run the Core
+    /// ArkSendFinalize (assembles the k=0 send link), advance the wallet,
+    /// ship the k=0 cheque, queue for settlement. Returns a list of
+    /// {request_id, txid, new_balance}.
+    #[pyo3(signature = (maildir_path, from_email))]
+    fn ark_trade_finalize(
+        &mut self,
+        py: Python<'_>,
+        maildir_path: String,
+        from_email: String,
+    ) -> PyResult<PyObject> {
+        let config = ::axiom_sdk::ark_trade::ArkTradeConfig {
+            from_email, peer_email: String::new(), maildir_path,
+            reference: String::new(), accept_yellow: true, accept_red: false,
+        };
+        let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
+        let result = ::axiom_sdk::ark_trade::ark_trade_finalize(self.get_inner_mut()?, &config);
+        drain_outbox_before_stop(&outbox_dir);
+        let outcomes = result.map_err(to_py_err)?;
+        let list = pyo3::types::PyList::empty(py);
+        for o in outcomes {
+            let dict = PyDict::new(py);
+            dict.set_item("request_id", &o.request_id)?;
+            dict.set_item("txid", hex::encode(o.txid))?;
+            dict.set_item("new_balance", o.new_balance)?;
+            list.append(dict)?;
+        }
+        Ok(list.into())
+    }
+
+    /// Ark leg 4 (§11.4): scan for incoming k=0 cheques and redeem each
+    /// LOCALLY (k=0 CL5 profile — no validators, no Nabla; Core assembles
+    /// the receiver-witnessed redeem link in-guest). Returns a list of
+    /// {txid, amount, new_balance}.
+    #[pyo3(signature = (maildir_path,))]
+    fn ark_trade_redeem(
+        &mut self,
+        py: Python<'_>,
+        maildir_path: String,
+    ) -> PyResult<PyObject> {
+        let config = ::axiom_sdk::ark_trade::ArkTradeConfig {
+            from_email: String::new(), peer_email: String::new(), maildir_path,
+            reference: String::new(), accept_yellow: true, accept_red: false,
+        };
+        let outcomes = ::axiom_sdk::ark_trade::ark_trade_redeem(self.get_inner_mut()?, &config)
+            .map_err(to_py_err)?;
+        let list = pyo3::types::PyList::empty(py);
+        for o in outcomes {
+            let dict = PyDict::new(py);
+            dict.set_item("txid", hex::encode(o.txid))?;
+            dict.set_item("amount", o.amount)?;
+            dict.set_item("new_balance", o.new_balance)?;
+            list.append(dict)?;
+        }
+        Ok(list.into())
+    }
+
+    /// Ark §12 settlement: replay each queued offline trade
+    /// (replayed as-is, same txid; settlement derived) through the online witness
+    /// pipeline. First settlement wins; a consume-once/fork refusal
+    /// surfaces as settled=false. Returns a list of {txid, settled, error}.
+    #[pyo3(signature = (maildir_path, from_email, validators, prev_validator_ids=vec![], blacklist=vec![], k=3, nabla_addresses=vec![], poll_timeout_secs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn ark_settle(
+        &mut self,
+        py: Python<'_>,
+        maildir_path: String,
+        from_email: String,
+        validators: Vec<(String, String)>,
+        prev_validator_ids: Vec<String>,
+        blacklist: Vec<String>,
+        k: usize,
+        nabla_addresses: Vec<String>,
+        poll_timeout_secs: Option<u64>,
+    ) -> PyResult<PyObject> {
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let prev_validator_ids: Vec<[u8; 32]> = ids_from_hex("prev_validator_ids", &prev_validator_ids)?;
+        let blacklist: Vec<[u8; 32]> = ids_from_hex("blacklist", &blacklist)?;
+        let config = ::axiom_sdk::send::SendConfig {
+            from_email,
+            maildir_path,
+            validators,
+            prev_validator_ids,
+            blacklist,
+            overlapped_signatures: vec![],
+            declared_balance: 0,
+            prev_receipts: vec![],
+            fact_chain: None,
+            nabla_hint: None,
+            clara_attestation: None,
+            reference: String::new(),
+            k,
+            poll_interval_ms: 200,
+            poll_timeout_secs: ::axiom_sdk::runtime::resolve_poll_timeout_secs(poll_timeout_secs),
+            nabla_addresses,
+            receiver_address: None,
+            allow_undersized: false,
+        };
+        let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
+        let result = ::axiom_sdk::ark_trade::ark_settle(self.get_inner_mut()?, &nabla, &config);
+        let outcomes = result.map_err(to_py_err)?;
+        let list = pyo3::types::PyList::empty(py);
+        for o in outcomes {
+            let dict = PyDict::new(py);
+            dict.set_item("txid", &o.txid_hex)?;
+            dict.set_item("settled", o.settled)?;
+            dict.set_item("error", o.error)?;
+            list.append(dict)?;
+        }
+        Ok(list.into())
+    }
+
+    /// §12.2 RECEIVER-side settlement — the mirror of `ark_settle`. Pulls in
+    /// any delivered validator settlement cheques and, for each queued offline
+    /// redeem, reverts to the pre-redeem snapshot and re-redeems the cheque
+    /// online (fee-free → idempotent) to register the claim (double-redeem
+    /// consume-once) and heal the scar. Returns a list of {txid, settled, error}.
+    #[allow(clippy::too_many_arguments)]
+    fn ark_settle_receive(
+        &mut self,
+        py: Python<'_>,
+        maildir_path: String,
+        from_email: String,
+        validators: Vec<(String, String)>,
+        prev_validator_ids: Vec<String>,
+        cheque_signer_ids: Vec<String>,
+        blacklist: Vec<String>,
+        k: usize,
+        nabla_tcp_addresses: Vec<String>,
+        nabla_http_addresses: Vec<String>,
+        poll_timeout_secs: Option<u64>,
+    ) -> PyResult<PyObject> {
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let prev_validator_ids: Vec<[u8; 32]> = ids_from_hex("prev_validator_ids", &prev_validator_ids)?;
+        let cheque_signer_ids: Vec<[u8; 32]> = ids_from_hex("cheque_signer_ids", &cheque_signer_ids)?;
+        let blacklist: Vec<[u8; 32]> = ids_from_hex("blacklist", &blacklist)?;
+        let config = ::axiom_sdk::redeem::RedeemConfig {
+            from_email,
+            maildir_path,
+            validators,
+            prev_validator_ids,
+            cheque_signer_ids,
+            blacklist,
+            nabla_tcp_addresses,
+            nabla_http_addresses,
+            receiver_fact_chain: None,
+            k,
+            poll_interval_ms: 200,
+            poll_timeout_secs: ::axiom_sdk::runtime::resolve_poll_timeout_secs(poll_timeout_secs),
+            acceptance: ::axiom_sdk_core::types::ChequeAcceptance::RequireConfirmed,
+        };
+        let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
+        let result = ::axiom_sdk::ark_trade::ark_settle_receive(self.get_inner_mut()?, &nabla, &config);
+        let outcomes = result.map_err(to_py_err)?;
+        let list = pyo3::types::PyList::empty(py);
+        for o in outcomes {
+            let dict = PyDict::new(py);
+            dict.set_item("txid", &o.txid_hex)?;
+            dict.set_item("settled", o.settled)?;
+            dict.set_item("error", o.error)?;
+            list.append(dict)?;
+        }
+        Ok(list.into())
+    }
+
+    /// §12.2 UNIFIED settlement (structural fix, soak 9): settle the wallet's
+    /// WHOLE offline chain — sends AND receives merged in chain order, one pass.
+    /// Prevents the out-of-order revert that flags `needs_resync` and blocks
+    /// burns. Returns a list of {txid, settled, error}.
+    #[allow(clippy::too_many_arguments)]
+    fn ark_settle_all(
+        &mut self,
+        py: Python<'_>,
+        maildir_path: String,
+        from_email: String,
+        validators: Vec<(String, String)>,
+        prev_validator_ids: Vec<String>,
+        cheque_signer_ids: Vec<String>,
+        blacklist: Vec<String>,
+        k: usize,
+        nabla_tcp_addresses: Vec<String>,
+        nabla_http_addresses: Vec<String>,
+        poll_timeout_secs: Option<u64>,
+    ) -> PyResult<PyObject> {
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let validators_s: Vec<([u8; 32], String, u32)> = validators.iter()
+            .filter_map(|(id_hex, email)| {
+                let bytes: [u8; 32] = hex::decode(id_hex).ok()?.try_into().ok()?;
+                Some((bytes, email.clone(), 0u32))
+            })
+            .collect();
+        let prev_ids: Vec<[u8; 32]> = ids_from_hex("prev_validator_ids", &prev_validator_ids)?;
+        let signer_ids: Vec<[u8; 32]> = ids_from_hex("cheque_signer_ids", &cheque_signer_ids)?;
+        let bl: Vec<[u8; 32]> = ids_from_hex("blacklist", &blacklist)?;
+
+        let send_config = ::axiom_sdk::send::SendConfig {
+            from_email: from_email.clone(),
+            maildir_path: maildir_path.clone(),
+            validators: validators_s.clone(),
+            prev_validator_ids: prev_ids.clone(),
+            blacklist: bl.clone(),
+            overlapped_signatures: vec![],
+            declared_balance: 0,
+            prev_receipts: vec![],
+            fact_chain: None,
+            nabla_hint: None,
+            clara_attestation: None,
+            reference: String::new(),
+            k,
+            poll_interval_ms: 200,
+            poll_timeout_secs: ::axiom_sdk::runtime::resolve_poll_timeout_secs(poll_timeout_secs),
+            nabla_addresses: nabla_tcp_addresses.clone(),
+            receiver_address: None,
+            allow_undersized: false,
+        };
+        let redeem_config = ::axiom_sdk::redeem::RedeemConfig {
+            from_email,
+            maildir_path,
+            validators: validators_s,
+            prev_validator_ids: prev_ids,
+            cheque_signer_ids: signer_ids,
+            blacklist: bl,
+            nabla_tcp_addresses,
+            nabla_http_addresses,
+            receiver_fact_chain: None,
+            k,
+            poll_interval_ms: 200,
+            poll_timeout_secs: ::axiom_sdk::runtime::resolve_poll_timeout_secs(poll_timeout_secs),
+            acceptance: ::axiom_sdk_core::types::ChequeAcceptance::RequireConfirmed,
+        };
+        let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
+        let result = ::axiom_sdk::ark_trade::ark_settle_all(
+            self.get_inner_mut()?, &nabla, &send_config, &redeem_config);
+        let outcomes = result.map_err(to_py_err)?;
+        let list = pyo3::types::PyList::empty(py);
+        for o in outcomes {
+            let dict = PyDict::new(py);
+            dict.set_item("txid", &o.txid_hex)?;
+            dict.set_item("settled", o.settled)?;
+            dict.set_item("error", o.error)?;
+            list.append(dict)?;
+        }
+        Ok(list.into())
+    }
+
+    /// §12.9 read-only sweep of BOTH Ark settlement queues. Returns a list of
+    /// dicts {id, kind, status} — the standard Nabla registration lifecycle per
+    /// queued entry. Registers nothing; touches no k0 link. The caller decides
+    /// `ark_settle` (wait) vs `ark_discard` (give up).
+    #[pyo3(signature = (nabla_tcp_addresses=vec![]))]
+    fn ark_pending_status(
+        &self,
+        py: Python<'_>,
+        nabla_tcp_addresses: Vec<String>,
+    ) -> PyResult<PyObject> {
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let rows = ::axiom_sdk::ark_trade::ark_pending_status(
+            self.get_inner()?, &nabla, &nabla_tcp_addresses,
+        ).map_err(to_py_err)?;
+        let list = pyo3::types::PyList::empty(py);
+        for r in rows {
+            let dict = PyDict::new(py);
+            dict.set_item("id", &r.id)?;
+            dict.set_item("kind", &r.kind)?;
+            dict.set_item("status", &r.status)?;
+            list.append(dict)?;
+        }
+        Ok(list.into())
+    }
+
+    /// §12.4 / §12.9 LOCAL discard of an un-settled pending Ark credit. Takes a
+    /// queue entry id (txid_hex for a send, cheque_id for a redeem), reverts the
+    /// wallet to that record's pre snapshot (dropping the optimistic redeem
+    /// credit), removes the queue entry, saves. No network, no witnesses.
+    /// Returns the amount discarded.
+    fn ark_discard(&mut self, id: &str) -> PyResult<u64> {
+        ::axiom_sdk::ark_trade::ark_discard(self.get_inner_mut()?, id).map_err(to_py_err)
     }
 
     /// Automatic wallet recovery — analyzes state, runs appropriate fix.
@@ -1786,7 +2369,7 @@ impl Wallet {
     /// Handles: CLARA TX_HEAL (poisoned committers), burn (scarred FACT),
     /// supplemental Nabla registration. Returns dict with
     /// {issues_found, issues_fixed, healthy}.
-    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![], smtp_host="127.0.0.1".to_string(), smtp_port=2525))]
+    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![]))]
     fn heal(
         &mut self,
         maildir_path: String,
@@ -1794,23 +2377,15 @@ impl Wallet {
         validators: Vec<(String, String)>,
         nabla_tcp_addresses: Vec<String>,
         nabla_http_addresses: Vec<String>,
-        smtp_host: String,
-        smtp_port: u16,
     ) -> PyResult<PyObject> {
-        let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-            smtp_host,
-            smtp_port,
-            smtp_timeout: 30,
-        };
-        let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
 
         let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
-            .filter_map(|(id_hex, email)| {
-                let bytes: [u8; 32] = hex::decode(&id_hex).ok()?.try_into().ok()?;
-                Some((bytes, email, 0u32))
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
             })
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
 
         let config = ::axiom_sdk::heal::HealConfig {
             from_email,
@@ -1821,11 +2396,9 @@ impl Wallet {
         };
 
         let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
-        let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
         let result = ::axiom_sdk::heal::heal(
             self.get_inner_mut()?, &nabla, &config,
         );
-        carrier.stop();
         let result = result.map_err(to_py_err)?;
 
         Python::with_gil(|py| {
@@ -1833,6 +2406,8 @@ impl Wallet {
             dict.set_item("issues_found", result.issues_found)?;
             dict.set_item("issues_fixed", result.issues_fixed)?;
             dict.set_item("healthy", result.healthy)?;
+            dict.set_item("permanent_conflicts", result.permanent_conflicts.clone())?;
+            dict.set_item("awaiting_backfill", result.awaiting_backfill.clone())?; // KI#204
             Ok(dict.into())
         })
     }
@@ -1841,7 +2416,37 @@ impl Wallet {
     /// witnesses are unreachable, so it can resume sending. Explicit,
     /// client-initiated; mirrors `heal()`'s carrier/transport setup.
     /// Returns `True` when the re-anchor was k-witnessed and committed.
-    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![], smtp_host="127.0.0.1".to_string(), smtp_port=2525))]
+    /// KI#216 INITIAL-ANCHOR (`docs/AXIOM_DESIGN_FirstAnchor.md`): create this
+    /// wallet's OWN first, key-anchored state before it ever receives. Only for
+    /// a wallet with NO history (else `WalletAlreadyAnchored`). User-initiated;
+    /// anchor BEFORE sharing the address. Returns True when k-witnessed + registered.
+    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![]))]
+    fn initial_anchor(
+        &mut self,
+        maildir_path: String,
+        from_email: String,
+        validators: Vec<(String, String)>,
+        nabla_tcp_addresses: Vec<String>,
+        nabla_http_addresses: Vec<String>,
+    ) -> PyResult<bool> {
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let config = ::axiom_sdk::heal::HealConfig {
+            from_email,
+            maildir_path,
+            validators,
+            nabla_tcp_addresses,
+            nabla_http_addresses,
+        };
+        ::axiom_sdk::heal::initial_anchor(self.get_inner_mut()?, &nabla, &config).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![]))]
     fn hal_reanchor(
         &mut self,
         maildir_path: String,
@@ -1849,23 +2454,15 @@ impl Wallet {
         validators: Vec<(String, String)>,
         nabla_tcp_addresses: Vec<String>,
         nabla_http_addresses: Vec<String>,
-        smtp_host: String,
-        smtp_port: u16,
     ) -> PyResult<bool> {
-        let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-            smtp_host,
-            smtp_port,
-            smtp_timeout: 30,
-        };
-        let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
 
         let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
-            .filter_map(|(id_hex, email)| {
-                let bytes: [u8; 32] = hex::decode(&id_hex).ok()?.try_into().ok()?;
-                Some((bytes, email, 0u32))
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
             })
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
 
         let config = ::axiom_sdk::heal::HealConfig {
             from_email,
@@ -1876,11 +2473,9 @@ impl Wallet {
         };
 
         let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
-        let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
         let result = ::axiom_sdk::heal::hal_reanchor(
             self.get_inner_mut()?, &nabla, &config,
         );
-        carrier.stop();
         result.map_err(to_py_err)
     }
 
@@ -1899,27 +2494,19 @@ impl Wallet {
         validators: Vec<(String, String)>,
         nabla_tcp_addresses: Vec<String>,
         nabla_http_addresses: Vec<String>,
-        smtp_host: String,
-        smtp_port: u16,
     ) -> PyResult<bool> {
         let failed_send_tx: ::axiom_core_logic::types::Transaction =
             ciborium::from_reader(failed_send_tx_cbor.as_slice()).map_err(|e|
                 to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
                     ::axiom_sdk_core::errors::ErrorCode::InternalError,
                     format!("recall: bad failed_send_tx CBOR: {}", e))))?;
-        let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-            smtp_host,
-            smtp_port,
-            smtp_timeout: 30,
-        };
-        let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
         let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
-            .filter_map(|(id_hex, email)| {
-                let bytes: [u8; 32] = hex::decode(&id_hex).ok()?.try_into().ok()?;
-                Some((bytes, email, 0u32))
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
             })
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
         let config = ::axiom_sdk::heal::HealConfig {
             from_email,
             maildir_path,
@@ -1928,11 +2515,351 @@ impl Wallet {
             nabla_http_addresses,
         };
         let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
-        let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
         let result = ::axiom_sdk::heal::recall(
             self.get_inner_mut()?, &nabla, &config, &failed_send_tx,
         );
-        carrier.stop();
+        result.map_err(to_py_err)
+    }
+
+    /// ⚠ **VALIDATOR OPERATORS ONLY.** Continue a certificate request that was
+    /// interrupted before three issuers had signed.
+    ///
+    /// **This is the normal completion path, not an error path.** CL8 SPHINCS+
+    /// signing measures ~70s inside the DMAP-VM — routinely longer than a hop
+    /// window — so a certificate request frequently outlives the call that
+    /// started it. A witness reply has no expiry: one that arrives after the
+    /// client stopped waiting still counts, and this sweeps it up.
+    ///
+    /// Returns `(bundle_cbor, txid_hex, provisional)`.
+    #[pyo3(signature = (maildir_path, from_email, validators,
+                        nabla_tcp_addresses, nabla_http_addresses=vec![],
+                        poll_timeout_secs=None, collect_timeout_secs=None))]
+    fn resume_vbc_request(
+        &mut self,
+        maildir_path: String,
+        from_email: String,
+        validators: Vec<(String, String)>,
+        nabla_tcp_addresses: Vec<String>,
+        nabla_http_addresses: Vec<String>,
+        poll_timeout_secs: Option<u64>,
+        collect_timeout_secs: Option<u64>,
+    ) -> PyResult<(Vec<u8>, String, bool)> {
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let validators: Vec<([u8; 32], String, u32)> = validators
+            .into_iter()
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let mut nabla_addresses = nabla_tcp_addresses.clone();
+        nabla_addresses.extend(nabla_http_addresses.iter().cloned());
+        let declared_balance = self.get_inner_mut()?.balance();
+        let config = ::axiom_sdk::send::SendConfig {
+            from_email,
+            maildir_path,
+            validators,
+            prev_validator_ids: Vec::new(),
+            blacklist: Vec::new(),
+            overlapped_signatures: Vec::new(),
+            declared_balance,
+            prev_receipts: Vec::new(),
+            fact_chain: None,
+            nabla_hint: None,
+            clara_attestation: None,
+            reference: "vbc-request".to_string(),
+            k: 3,
+            poll_interval_ms: 200,
+            poll_timeout_secs:
+                ::axiom_sdk::runtime::resolve_poll_timeout_secs(poll_timeout_secs),
+            nabla_addresses,
+            receiver_address: None,
+            allow_undersized: false,
+        };
+        let out = ::axiom_sdk::validator_join::resume_vbc_request(
+            self.get_inner_mut()?, &nabla, &config, collect_timeout_secs.unwrap_or(300),
+        ).map_err(to_py_err)?;
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&out.bundle, &mut cbor).map_err(|e| {
+            to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
+                ::axiom_sdk_core::errors::ErrorCode::InternalError,
+                format!("resume_vbc_request: bundle encode failed: {e}"),
+            ))
+        })?;
+        Ok((cbor, out.txid, out.provisional))
+    }
+
+    /// ⚠ **VALIDATOR OPERATORS ONLY — a general user must never call this.**
+    ///
+    /// Request a validator certificate (VBC) from exactly three meta-validators
+    /// as an ordinary witnessed transaction
+    /// (`AXIOM_DESIGN_ValidatorJoin.md` §5.2.2d).
+    ///
+    /// Exposed to Python so the harness can obtain the PROVISIONAL certificate
+    /// that the §5.2.2b subsidy-claim gate now demands. It is NOT a wallet
+    /// feature: a general user who calls it spends a real transaction, advances
+    /// their sequence, and receives a certificate that confers no service
+    /// rights and expires in twelve hours.
+    ///
+    /// `validators` must hold EXACTLY three entries — the issuer set is signed
+    /// INTO the certificate, so the round must reach exactly the three it names.
+    ///
+    /// Returns `(bundle_cbor, txid_hex, provisional)`.
+    #[pyo3(signature = (sphincs_pk_hex, issuer_sphincs_pks_hex, issuer_certs_cbor, node_name,
+                        proof_cap, issued_at, expires_at, maildir_path,
+                        from_email, validators, nabla_tcp_addresses,
+                        nabla_http_addresses=vec![], poll_timeout_secs=None,
+                        candidacy=false, candidacy_entries=None, collect_timeout_secs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn request_vbc(
+        &mut self,
+        sphincs_pk_hex: String,
+        // The three issuers' SPHINCS+ PUBLIC keys, hex, in signing order.
+        // NOT validator_ids — both are 32 bytes, so nothing about their shape
+        // distinguishes them, and passing ids yields a certificate that fails
+        // late inside CL8 (E_INVALID_VBC).
+        issuer_sphincs_pks_hex: Vec<String>,
+        // §5.3 — the three issuers' OWN certificates, CBOR-encoded, in the same
+        // order. They carry the genesis lineages the rule is checked against
+        // and ride in supporting_vbcs; without them the certificate cannot
+        // verify at all.
+        issuer_certs_cbor: Vec<Vec<u8>>,
+        node_name: String,
+        proof_cap: String,
+        issued_at: u64,
+        expires_at: u64,
+        maildir_path: String,
+        from_email: String,
+        validators: Vec<(String, String)>,
+        nabla_tcp_addresses: Vec<String>,
+        nabla_http_addresses: Vec<String>,
+        poll_timeout_secs: Option<u64>,
+        // §5.2.2e part iii — produce the candidate's self-audit Pulse INSIDE
+        // the request, seeded with the round's attested tick (True for a
+        // PROVISIONAL request; False = no proof, CL8 refuses 1319).
+        candidacy: bool,
+        candidacy_entries: Option<u32>,
+        // §5.2.2f — seconds to wait for the mailed signatures (default 300).
+        collect_timeout_secs: Option<u64>,
+    ) -> PyResult<(Vec<u8>, String, bool)> {
+        let candidacy = if candidacy {
+            Some(::axiom_sdk::validator_join::CandidacySelfAudit { entries: candidacy_entries })
+        } else {
+            None
+        };
+        let sphincs_pk = hex::decode(&sphincs_pk_hex).map_err(|e| {
+            to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
+                ::axiom_sdk_core::errors::ErrorCode::InternalError,
+                format!("request_vbc: sphincs_pk must be hex: {e}"),
+            ))
+        })?;
+        let issuer_pks: Vec<Vec<u8>> = issuer_sphincs_pks_hex
+            .iter()
+            .map(|h| {
+                hex::decode(h).map_err(|e| {
+                    to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
+                        ::axiom_sdk_core::errors::ErrorCode::InternalError,
+                        format!("issuer SPHINCS+ pk must be hex: {e}"),
+                    ))
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let issuer_certs: Vec<::axiom_core_logic::types::VBC> = issuer_certs_cbor
+            .iter()
+            .map(|b| ciborium::from_reader(b.as_slice()).map_err(|e| {
+                to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
+                    ::axiom_sdk_core::errors::ErrorCode::InternalError,
+                    format!("issuer certificate did not decode: {e}"),
+                ))
+            }))
+            .collect::<PyResult<Vec<_>>>()?;
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let validators: Vec<([u8; 32], String, u32)> = validators
+            .into_iter()
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let mut nabla_addresses = nabla_tcp_addresses.clone();
+        nabla_addresses.extend(nabla_http_addresses.iter().cloned());
+        let declared_balance = self.get_inner_mut()?.balance();
+        let config = ::axiom_sdk::send::SendConfig {
+            from_email,
+            maildir_path,
+            validators,
+            prev_validator_ids: Vec::new(),
+            blacklist: Vec::new(),
+            overlapped_signatures: Vec::new(),
+            declared_balance,
+            prev_receipts: Vec::new(),
+            fact_chain: None,
+            nabla_hint: None,
+            clara_attestation: None,
+            reference: "vbc-request".to_string(),
+            // The issuer set IS the witness set — three, exactly.
+            k: 3,
+            poll_interval_ms: 200,
+            poll_timeout_secs:
+                ::axiom_sdk::runtime::resolve_poll_timeout_secs(poll_timeout_secs),
+            nabla_addresses,
+            receiver_address: None,
+            allow_undersized: false,
+        };
+        let out = ::axiom_sdk::validator_join::request_vbc(
+            self.get_inner_mut()?,
+            &nabla,
+            &config,
+            &sphincs_pk,
+            &issuer_pks,
+            &issuer_certs,
+            candidacy,
+            &node_name,
+            &proof_cap,
+            issued_at,
+            expires_at,
+            None, // previous_vbc (initial issuance)
+            None, // Q2-b renewal_work_receipt (None for a first issuance)
+                    collect_timeout_secs.unwrap_or(300),
+        )
+        .map_err(to_py_err)?;
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&out.bundle, &mut cbor).map_err(|e| {
+            to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
+                ::axiom_sdk_core::errors::ErrorCode::InternalError,
+                format!("request_vbc: bundle encode failed: {e}"),
+            ))
+        })?;
+        Ok((cbor, out.txid, out.provisional))
+    }
+
+    /// Discard the interrupted round on record for this wallet — an EXPLICIT
+    /// client action (RULE 5: the SDK never discards on its own). For a round
+    /// that can never complete — one saved under a Core the mesh no longer
+    /// accepts (handoff §14.11) — or a harness that wants a clean retry; a
+    /// discarded round's late replies are ignored. Returns whether a round was
+    /// on record. A round is on record ONLY after a hop TIMEOUT; a hard
+    /// refusal persists nothing (measured 2026-09-10). Before then harnesses deleted
+    /// `pending_round/current.cbor` by hand — the SDK's own `discard_pending_round`
+    /// existed but the wheel did not expose it (handoff §14.11).
+    fn discard_pending_round(&mut self) -> PyResult<bool> {
+        let w = self.get_inner_mut()?;
+        let had = ::axiom_sdk::send::load_pending_round(w).is_some();
+        ::axiom_sdk::send::discard_pending_round(w);
+        Ok(had)
+    }
+
+    /// §6b — register a candidate certificate with Nabla from THIS wallet (the
+    /// stake wallet the certificate names). `vbc_bundle_cbor` is what
+    /// `request_vbc` returned; the same bundle comes back with
+    /// `target_vbc.nabla_registration` set, verified under Core's rules.
+    /// A refusal raises with Nabla's status and reason verbatim.
+    #[pyo3(signature = (vbc_bundle_cbor, nabla_tcp_addresses))]
+    fn register_vbc(
+        &mut self,
+        vbc_bundle_cbor: Vec<u8>,
+        nabla_tcp_addresses: Vec<String>,
+    ) -> PyResult<Vec<u8>> {
+        let mut bundle: ::axiom_core_logic::types::VBCProofBundle =
+            ciborium::from_reader(vbc_bundle_cbor.as_slice()).map_err(|e| {
+                to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
+                    ::axiom_sdk_core::errors::ErrorCode::InternalError,
+                    format!("register_vbc: bundle did not decode: {e}"),
+                ))
+            })?;
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let stamped = ::axiom_sdk::validator_join::register_vbc(
+            self.get_inner_mut()?, &nabla, &nabla_tcp_addresses, &bundle,
+        ).map_err(to_py_err)?;
+        bundle.target_vbc = stamped;
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&bundle, &mut cbor).map_err(|e| {
+            to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
+                ::axiom_sdk_core::errors::ErrorCode::InternalError,
+                format!("register_vbc: bundle encode failed: {e}"),
+            ))
+        })?;
+        Ok(cbor)
+    }
+
+    /// §5.2.2e — produce and sign this wallet's candidacy SELF-AUDIT Pulse at
+    /// `tick` (use the same clock the certificate dates use); returns the
+    /// `PulseProofRequest` CBOR to pass as `request_vbc(candidacy_pulse_cbor=)`.
+    /// `entries` None = Core's floor (`PULSE_CANDIDACY_MIN_ENTRIES`). Real
+    /// Argon2id work — seconds on a workstation, longer on small silicon.
+    #[pyo3(signature = (tick, entries=None))]
+    fn self_audit_pulse(&self, tick: u64, entries: Option<u32>) -> PyResult<Vec<u8>> {
+        let proof = ::axiom_sdk::validator_join::self_audit_candidacy(self.get_inner()?, tick, entries)
+            .map_err(to_py_err)?;
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&proof, &mut cbor).map_err(|e| {
+            to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
+                ::axiom_sdk_core::errors::ErrorCode::InternalError,
+                format!("self_audit_pulse: encode failed: {e}"),
+            ))
+        })?;
+        Ok(cbor)
+    }
+
+    /// §6b — the same registration over a certificate bundle file's bytes
+    /// (`config/vbc-bundle.cbor`, ValidatorJoin §6b.12). Returns the bundle with
+    /// its target certificate STAMPED, ready to write back in place.
+    #[pyo3(signature = (bundle_cbor, nabla_tcp_addresses))]
+    fn register_vbc_file(
+        &mut self,
+        bundle_cbor: Vec<u8>,
+        nabla_tcp_addresses: Vec<String>,
+    ) -> PyResult<Vec<u8>> {
+        let mut bundle = ::axiom_sdk_core::validator_join::vbc_bundle_from_cbor(&bundle_cbor)
+            .map_err(to_py_err)?;
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        bundle.target_vbc = ::axiom_sdk::validator_join::register_vbc(
+            self.get_inner_mut()?, &nabla, &nabla_tcp_addresses, &bundle,
+        ).map_err(to_py_err)?;
+        ::axiom_sdk_core::validator_join::vbc_bundle_to_cbor(&bundle).map_err(to_py_err)
+    }
+
+    /// §10.0 FOB fee-claim — the stake wallet collects its validator's swept
+    /// fees (BoundedPools §10.0; KI#83 flow — wallet-initiated, validators
+    /// never contact validators). Fetches the Nabla FobClaimAttestation,
+    /// drives the witnessed no-debit claim self-send, and arms the register
+    /// with the attestation (Nabla verify #1 + pool sweep). Completion is the
+    /// STANDARD redeem of the claim cheque — this call never auto-redeems.
+    /// Returns True when the claim tx was k-witnessed and committed.
+    #[pyo3(signature = (validator_id_hex, is_dev, maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![]))]
+    fn claim_validator_fees(
+        &mut self,
+        validator_id_hex: String,
+        is_dev: bool,
+        maildir_path: String,
+        from_email: String,
+        validators: Vec<(String, String)>,
+        nabla_tcp_addresses: Vec<String>,
+        nabla_http_addresses: Vec<String>,
+    ) -> PyResult<bool> {
+        let validator_id: [u8; 32] = hex::decode(&validator_id_hex)
+            .ok().and_then(|b| b.try_into().ok())
+            .ok_or_else(|| to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
+                ::axiom_sdk_core::errors::ErrorCode::InternalError,
+                "claim_validator_fees: validator_id must be 64 hex chars".to_string())))?;
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let config = ::axiom_sdk::heal::HealConfig {
+            from_email,
+            maildir_path,
+            validators,
+            nabla_tcp_addresses,
+            nabla_http_addresses,
+        };
+        let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
+        let result = ::axiom_sdk::heal::claim_validator_fees(
+            self.get_inner_mut()?, &nabla, &config, validator_id, is_dev,
+        );
         result.map_err(to_py_err)
     }
 
@@ -1943,7 +2870,64 @@ impl Wallet {
     /// mesh-wide. Call after the re-anchor's k-witness round converges (success),
     /// the completion window lapses (fail), or to retry. Mirrors `hal_reanchor`.
     /// Returns `True` when the completion was k-witnessed and committed.
-    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![], smtp_host="127.0.0.1".to_string(), smtp_port=2525))]
+    /// Contribution emission claim (YP §25.2.4, design §4.2a) — sent by THIS
+    /// wallet, which must be the wallet of the certificate's own key (the
+    /// validator's stake wallet / the Nabla node's node-key wallet), PAID TO
+    /// `operational_wallet_id`. `pool`: 1 = validator, 2 = Nabla node;
+    /// `identity_cert_hex`: `emission_identity_bundle(bundle_cbor)` (its stamped vbc-bundle.cbor) for a validator,
+    /// `nabla-node --emission-bundle` for a node; `epoch`: the current emission
+    /// epoch (Nabla `/status` `emission_epoch`). Returns the witnessed send's
+    /// txid hex; the Operational wallet redeems the cheque as for any send.
+    #[pyo3(signature = (pool, identity_cert_hex, epoch, operational_wallet_id, maildir_path, from_email, validators, nabla_tcp_addresses=vec![], poll_timeout_secs=None))]
+    fn claim_emission(
+        &mut self,
+        pool: u8,
+        identity_cert_hex: String,
+        epoch: u64,
+        operational_wallet_id: String,
+        maildir_path: String,
+        from_email: String,
+        validators: Vec<(String, String)>,
+        nabla_tcp_addresses: Vec<String>,
+        poll_timeout_secs: Option<u64>,
+    ) -> PyResult<String> {
+        let identity_cert = hex::decode(&identity_cert_hex).map_err(|_| to_py_err(::axiom_sdk_core::errors::SdkError::fatal(
+            ::axiom_sdk_core::errors::ErrorCode::InternalError, "claim_emission: identity_cert must be hex".to_string())))?;
+        let nabla = ::axiom_sdk::TcpNablaTransport::new();
+        let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let declared_balance = self.get_inner()?.balance();
+        let config = ::axiom_sdk::send::SendConfig {
+            from_email,
+            maildir_path,
+            validators,
+            prev_validator_ids: Vec::new(),
+            blacklist: Vec::new(),
+            overlapped_signatures: Vec::new(),
+            declared_balance,
+            prev_receipts: Vec::new(),
+            fact_chain: None,
+            nabla_hint: None,
+            clara_attestation: None,
+            reference: "emission-claim".to_string(),
+            k: 3,
+            poll_interval_ms: 200,
+            poll_timeout_secs: ::axiom_sdk::runtime::resolve_poll_timeout_secs(poll_timeout_secs),
+            nabla_addresses: nabla_tcp_addresses,
+            receiver_address: None,
+            allow_undersized: false,
+        };
+        let r = ::axiom_sdk::heal::claim_emission(
+            self.get_inner_mut()?, &nabla, &config, pool, identity_cert, epoch, &operational_wallet_id,
+        ).map_err(to_py_err)?;
+        Ok(hex::encode(r.txid))
+    }
+
+    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![]))]
     fn hal_complete(
         &mut self,
         maildir_path: String,
@@ -1951,23 +2935,15 @@ impl Wallet {
         validators: Vec<(String, String)>,
         nabla_tcp_addresses: Vec<String>,
         nabla_http_addresses: Vec<String>,
-        smtp_host: String,
-        smtp_port: u16,
     ) -> PyResult<bool> {
-        let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-            smtp_host,
-            smtp_port,
-            smtp_timeout: 30,
-        };
-        let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
 
         let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
-            .filter_map(|(id_hex, email)| {
-                let bytes: [u8; 32] = hex::decode(&id_hex).ok()?.try_into().ok()?;
-                Some((bytes, email, 0u32))
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
             })
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
 
         let config = ::axiom_sdk::heal::HealConfig {
             from_email,
@@ -1978,11 +2954,9 @@ impl Wallet {
         };
 
         let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
-        let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
         let result = ::axiom_sdk::heal::hal_complete(
             self.get_inner_mut()?, &nabla, &config,
         );
-        carrier.stop();
         result.map_err(to_py_err)
     }
 
@@ -1990,7 +2964,7 @@ impl Wallet {
     /// Self-tx de-orchestration: `heal()` no longer auto-burns (that was the
     /// treadmill source); the app/user calls this deliberately. Returns the count
     /// of scars burned. See docs/AXIOM_DESIGN_SelfTransactions.md.
-    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![], smtp_host="127.0.0.1".to_string(), smtp_port=2525))]
+    #[pyo3(signature = (maildir_path, from_email, validators, nabla_tcp_addresses=vec![], nabla_http_addresses=vec![]))]
     fn burn_scars(
         &mut self,
         maildir_path: String,
@@ -1998,23 +2972,15 @@ impl Wallet {
         validators: Vec<(String, String)>,
         nabla_tcp_addresses: Vec<String>,
         nabla_http_addresses: Vec<String>,
-        smtp_host: String,
-        smtp_port: u16,
     ) -> PyResult<usize> {
-        let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-            smtp_host,
-            smtp_port,
-            smtp_timeout: 30,
-        };
-        let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
 
         let validators: Vec<([u8; 32], String, u32)> = validators.into_iter()
-            .filter_map(|(id_hex, email)| {
-                let bytes: [u8; 32] = hex::decode(&id_hex).ok()?.try_into().ok()?;
-                Some((bytes, email, 0u32))
+            .map(|(id_hex, email)| {
+                let bytes = ids_from_hex("validators", core::slice::from_ref(&id_hex))?.remove(0);
+                Ok((bytes, email, 0u32))
             })
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
 
         let config = ::axiom_sdk::heal::HealConfig {
             from_email,
@@ -2025,11 +2991,9 @@ impl Wallet {
         };
 
         let outbox_dir = format!("{}/outbox", self.get_inner_mut()?.dir());
-        let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
         let result = ::axiom_sdk::heal::burn_scars(
             self.get_inner_mut()?, &nabla, &config,
         );
-        carrier.stop();
         result.map_err(to_py_err)
     }
 
@@ -2049,6 +3013,10 @@ impl Wallet {
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
         match ::axiom_sdk::nabla::query_txid(&nabla, &nabla_addresses, txid_hex) {
             Some(val) => {
+                // KI#242: the SDK answers typed; JSON is made HERE, at the Python
+                // boundary (via `to_value`, so the object matches the old map).
+                let val = serde_json::to_value(&val)
+                    .map_err(|e| PyRuntimeError::new_err(format!("json: {}", e)))?;
                 let json_mod = py.import("json")?;
                 let s = serde_json::to_string(&val)
                     .map_err(|e| PyRuntimeError::new_err(format!("json: {}", e)))?;
@@ -2074,9 +3042,17 @@ impl Wallet {
         nabla_addresses: Vec<String>,
     ) -> PyResult<bool> {
         let nabla = ::axiom_sdk::TcpNablaTransport::new();
-        let pk = self.get_inner()?.public_key();
+        let w = self.get_inner()?;
+        let claimant_wallet_id = w.address().map_err(to_py_err)?;
+        // YPX-022 §2.1.2a (KI#205): the claim is signed by this wallet's key
+        // over its own address — the ONE builder in sdk-core does it.
+        let claimant = ::axiom_sdk_core::redeem::ChequeClaimant {
+            private_key: w.private_key(),
+            public_key: w.public_key(),
+            wallet_address: &claimant_wallet_id,
+        };
         Ok(::axiom_sdk::nabla::register_cheque_claim(
-            &nabla, &nabla_addresses, txid_hex, pk,
+            &nabla, &nabla_addresses, txid_hex, &claimant,
         ).is_some())
     }
 
@@ -2100,9 +3076,22 @@ impl Wallet {
         // when the SDK has a typed ValidatorCheque to read from
         // (redeem.rs); this lower-level verify entrypoint is for
         // raw txid checks and falls through to the picker.
+        let w = self.get_inner()?;
+        let claimant_wallet_id = w.address().map_err(to_py_err)?;
+        // YPX-022 §2.1.2a (KI#205): the claim inside verify is signed by this
+        // wallet's key over its own address.
+        let claimant = ::axiom_sdk_core::redeem::ChequeClaimant {
+            private_key: w.private_key(),
+            public_key: w.public_key(),
+            wallet_address: &claimant_wallet_id,
+        };
         let result = ::axiom_sdk::nabla::verify_cheque(
-            &nabla, &nabla_addresses, sender_wallet_pk, cheque_txid_hex, scar_count, None,
+            &nabla, &nabla_addresses, sender_wallet_pk, cheque_txid_hex,
+            &claimant, scar_count, None,
         );
+        // KI#242: typed `ChequeVerdict`; serialized at the Python boundary.
+        let result = serde_json::to_value(&result)
+            .map_err(|e| PyRuntimeError::new_err(format!("json: {}", e)))?;
         let json_mod = py.import("json")?;
         let s = serde_json::to_string(&result)
             .map_err(|e| PyRuntimeError::new_err(format!("json: {}", e)))?;
@@ -2163,6 +3152,27 @@ impl Wallet {
 #[pyfunction]
 fn setup(app_dir: &str) -> PyResult<()> {
     ::axiom_sdk::setup(app_dir).map_err(to_py_err)
+}
+
+/// §5.3 — the TARGET certificate of a bundle file (`config/vbc-bundle.cbor`) as the raw
+/// `VBC` CBOR `request_vbc(..., issuer_certs_cbor, ...)` takes: an issuer's certificate is
+/// the target of the issuer's own bundle. Decoded and re-encoded through the Core type
+/// (ValidatorJoin §6b.12 — no JSON, nothing hand-parsed).
+#[pyfunction]
+fn vbc_bundle_target(bundle_cbor: &[u8]) -> PyResult<Vec<u8>> {
+    let bundle = ::axiom_sdk_core::validator_join::vbc_bundle_from_cbor(bundle_cbor).map_err(to_py_err)?;
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&bundle.target_vbc, &mut cbor).map_err(|e| {
+        pyo3::exceptions::PyValueError::new_err(format!("vbc_bundle_target: encode failed: {e}"))
+    })?;
+    Ok(cbor)
+}
+
+/// YP §25.2.4 — a validator's `identity_cert` for `claim_emission`: its stamped certificate
+/// bundle (`config/vbc-bundle.cbor`), issuer certificates inside, as hex.
+#[pyfunction]
+fn emission_identity_bundle(bundle_cbor: &[u8]) -> PyResult<String> {
+    Ok(hex::encode(::axiom_sdk::heal::emission_identity_bundle(bundle_cbor).map_err(to_py_err)?))
 }
 
 /// Offline-verify a Send Proof CBOR bundle (e.g. read from
@@ -2238,21 +3248,35 @@ fn verify_send_proof_core(
     Ok(d.into())
 }
 
-/// Set the carrier preference for future witness rounds.
-/// `prefs` is an ordered list of scheme names (lowercase),
-/// highest priority first. Accepted: "tot", "fatmama", "email".
-/// Empty list = default (email-only). Raises on unknown scheme.
-/// Takes effect on the next witness round.
+/// Set this client's per-hop wait, once, for every subsequent witness round
+/// (YP-SDK §4.6b). `None` restores the SDK's built-in 60s.
+///
+/// The correct value depends on the CARRIER, not the protocol: loopback
+/// answers in milliseconds, a real mail provider takes tens of seconds on the
+/// return leg. Before this existed the value was a per-call argument with an
+/// invisible default, and a harness ended up passing it at ONE call site and
+/// silently taking the default at fourteen others.
 #[pyfunction]
-fn set_carrier_preference(prefs: Vec<String>) -> PyResult<()> {
-    ::axiom_sdk::runtime::set_carrier_preference(prefs).map_err(to_py_err)
+#[pyo3(signature = (secs=None))]
+fn set_poll_timeout_secs(secs: Option<u64>) {
+    ::axiom_sdk::runtime::set_poll_timeout_secs(secs);
 }
 
-/// Snapshot the current carrier preference. Returns an empty list
-/// if no preference has been set (default: email-only).
+/// Declare the carriers THIS PROCESS can deliver over — a per-host
+/// capability set, no default (AXIOM_DESIGN_CarrierBoundary.md §4.2;
+/// replaced `set_carrier_preference`, KI#154). The soak ships outbox
+/// files over SMTP, so it declares ["email"]; a harness that also runs
+/// a TOT drainer declares ["email", "tot"]. Until declared, every send
+/// raises with a clear message.
 #[pyfunction]
-fn get_carrier_preference() -> Vec<String> {
-    ::axiom_sdk::runtime::get_carrier_preference()
+fn declare_carriers(carriers: Vec<String>) -> PyResult<()> {
+    ::axiom_sdk::runtime::declare_carriers(carriers).map_err(to_py_err)
+}
+
+/// The declared set (case-folded). Empty = nothing declared.
+#[pyfunction]
+fn declared_carriers() -> Vec<String> {
+    ::axiom_sdk::runtime::declared_carriers()
 }
 
 /// Read-only check — returns True after a successful setup() call.
@@ -2288,13 +3312,6 @@ fn is_jit_warm() -> bool {
 }
 
 #[pyfunction]
-fn compute_owner_proof(py: Python<'_>, private_key: &[u8], signing_message: &[u8]) -> PyResult<PyObject> {
-    let proof = axiom_sdk_core::send::compute_owner_proof(private_key, signing_message)
-        .map_err(to_py_err)?;
-    Ok(PyBytes::new(py, &proof).into())
-}
-
-#[pyfunction]
 fn derive_owner_auth_hash(py: Python<'_>, private_key: &[u8]) -> PyResult<PyObject> {
     let hash = axiom_sdk_core::send::derive_owner_auth_hash(private_key)
         .map_err(to_py_err)?;
@@ -2317,23 +3334,20 @@ fn select_validators(
     blacklist: Vec<String>,
     random_seed: Vec<u8>,
 ) -> PyResult<Vec<usize>> {
-    let available: Vec<[u8; 32]> = available_ids.iter()
-        .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-        .collect();
-    let prev: Vec<[u8; 32]> = prev_validator_ids.iter()
-        .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-        .collect();
-    let bl: Vec<[u8; 32]> = blacklist.iter()
-        .filter_map(|s| hex::decode(s).ok().and_then(|b| b.try_into().ok()))
-        .collect();
+    let available: Vec<[u8; 32]> = ids_from_hex("available_ids", &available_ids)?;
+    let prev: Vec<[u8; 32]> = ids_from_hex("prev_validator_ids", &prev_validator_ids)?;
+    let bl: Vec<[u8; 32]> = ids_from_hex("blacklist", &blacklist)?;
     // Python helper exposes the legacy identity-only selector
     // shape (no tier filter, no ZKP preference). Pre-mainnet
     // soak / pmc helpers use this; production code paths go
     // through the Rust SDK callers which pass `proof_caps` +
     // `requires_zkp` from the receiver tier.
-    Ok(axiom_sdk_core::send::select_validators(
-        &available, None, false, k, &prev, &bl, &random_seed,
-    ))
+    axiom_sdk_core::send::select_validators(
+        &available, None, false, k, &prev, &bl,
+        &[], // reachability ordering: the harness keeps its own avoid list (soak _apply_validator_avoid)
+        &random_seed,
+    ).map_err(|sf| PyRuntimeError::new_err(format!(
+        "S-ABR overlap shortfall: {} of {} previous witnesses reachable (KI#101)", sf.reachable, sf.required)))
 }
 
 #[pyfunction]
@@ -2350,8 +3364,11 @@ fn build_signing_message(
     epoch: u64,
     is_heal: bool,
 ) -> PyResult<PyObject> {
+    let consumed: &[u8; 32] = consumed_state_id.try_into().map_err(|_| pyo3::exceptions::PyValueError::new_err(
+        format!("consumed_state_id must be 32 bytes, got {}", consumed_state_id.len())))?;
+    // KI#55: Core's own builder (`compute_signing_message_public`) via the SDK.
     let msg = axiom_sdk_core::send::build_signing_message(
-        consumed_state_id, wallet_seq, sender_wallet_id, receiver_wallet_id,
+        consumed, wallet_seq, sender_wallet_id, receiver_wallet_id,
         amount, reference, nonce, epoch, is_heal,
     );
     Ok(PyBytes::new(py, &msg).into())
@@ -2600,10 +3617,11 @@ fn send_witness_to_selected(
         .map(|s| s.as_str()).collect();
 
     let k = selected_validators.len();
-    let sabr_overlap = if !prev_validator_ids.is_empty() {
-        let n = prev_validator_ids.len();
-        if n >= 3 { (n / 2) + 1 } else { 0 }
-    } else if k >= 3 { (k / 2) + 1 } else { 0 };
+    // YP §17.3.1.4 v2.19.0 (KI#150): overlap is Core's `sabr_overlap(prev_k)`,
+    // not a hand mirror of it.
+    let sabr_overlap = axiom_core_logic::wallet_id::sabr_overlap(
+        if !prev_validator_ids.is_empty() { prev_validator_ids.len() } else { k } as u8,
+    ) as usize;
 
     let mut accumulated_sigs: Vec<ciborium::Value> = Vec::new();
     let mut responses: Vec<(String, PyObject)> = Vec::new();
@@ -2886,30 +3904,20 @@ fn discover_nabla(env_path: &str) -> PyResult<Vec<String>> {
 /// SMTP carrier; the discovery email lands in outbox and ships once
 /// the carrier picks it up.
 #[pyfunction]
-#[pyo3(signature = (wallet, seed_email, from_email, maildir_inbox, smtp_host="127.0.0.1".to_string(), smtp_port=2525))]
+#[pyo3(signature = (wallet, seed_email, from_email, maildir_inbox))]
 fn discover_validators_from_vsp(
     wallet: &mut Wallet,
     seed_email: &str,
     from_email: &str,
     maildir_inbox: &str,
-    smtp_host: String,
-    smtp_port: u16,
 ) -> PyResult<Vec<(String, String)>> {
-    let kiddo_cfg = ::axiom_sdk_transports::kiddo::KiddoConfig {
-        smtp_host,
-        smtp_port,
-        smtp_timeout: 30,
-    };
-    let kiddo = ::axiom_sdk_transports::kiddo::Kiddo::new(kiddo_cfg);
     let inner = wallet.get_inner_mut()?;
     let outbox_dir = format!("{}/outbox", inner.dir());
     let wallet_dir = inner.dir().to_string();
     let storage = inner.storage_ref();
-    let carrier = ::axiom_sdk_transports::kiddo::Carrier::start(outbox_dir, kiddo, 100);
     let infos = ::axiom_sdk::discovery::discover_from_validator(
         storage, &wallet_dir, seed_email, from_email, maildir_inbox,
     );
-    carrier.stop();
     let infos = infos.map_err(to_py_err)?;
     Ok(infos.into_iter().map(|v| v.id_tuple).collect())
 }
@@ -2940,6 +3948,37 @@ fn genesis_sdid(py: Python<'_>) -> PyObject {
 fn genesis_lineage_hash(py: Python<'_>) -> PyObject {
     let h = axiom_core_logic::types::genesis_lineage_hash();
     PyBytes::new(py, &h).into()
+}
+
+/// §5.2.3a — what a validator stake claim PAYS, in atoms, per tier.
+///
+/// Exposed so a harness cannot type the number itself. It is NOT the stake
+/// floor: a claim pays the floor plus a fee allowance, because the witness fee
+/// comes out of the amount in transit. The two were the same constant until
+/// 2026-09-04, and the gate carried one table used as both — which is exactly
+/// how it kept sending 500 to a Core that had begun requiring 505.
+#[pyfunction]
+fn validator_stake_claim_atoms(tier: u8) -> PyResult<u64> {
+    match tier {
+        2 => Ok(axiom_core_logic::types::TIER2_CLAIM_ATOMS),
+        3 => Ok(axiom_core_logic::types::TIER3_CLAIM_ATOMS),
+        _ => Err(pyo3::exceptions::PyValueError::new_err(
+            format!("tier {tier} has no subsidy claim — only tiers 2 and 3 draw from a pool"))),
+    }
+}
+
+/// §7.1 — what a validator claiming through that kind must land at, in atoms. The
+/// other half of the pair above. Ruled 2026-09-13: a Community claim must clear the
+/// ONE stake floor (`validator_stake_floor_axc`); a Foundation claim is a stimulus
+/// and must land at `foundation_stimulus_landed_axc` (above the floor).
+#[pyfunction]
+fn validator_min_stake_atoms(tier: u8) -> PyResult<u64> {
+    match tier {
+        2 => Ok(axiom_core_logic::types::FOUNDATION_STIMULUS_LANDED_ATOMS),
+        3 => Ok(axiom_core_logic::types::VALIDATOR_STAKE_FLOOR_ATOMS),
+        _ => Err(pyo3::exceptions::PyValueError::new_err(
+            format!("tier {tier} has no subsidised stake floor"))),
+    }
 }
 
 #[pyfunction]
@@ -2995,21 +4034,27 @@ fn extract_k_from_wallet_id(wallet_id: &str) -> u8 {
 
 #[pymodule]
 fn axiom_sdk_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // KI#240: which register twin set this wheel's core/logic carries ("dev"/"real").
+    // A harness can assert it equals the network's; scripts/build_profile.py verify
+    // greps the marker bytes in the installed .so against the ELF's profile.
+    m.add("TUNING_PROFILE", axiom_core_logic::version::TUNING_PROFILE)?;
+    m.add("TUNING_PROFILE_MARKER", axiom_core_logic::version::TUNING_PROFILE_MARKER)?;
     m.add_class::<App>()?;
     m.add_class::<Wallet>()?;
     // SDK runtime — mandatory process-start initialisation.
     // Soak harness / Python tooling MUST call setup() in __main__
     // (and again in each forked subprocess; OnceLock is per-process).
     m.add_function(wrap_pyfunction!(setup, m)?)?;
+    m.add_function(wrap_pyfunction!(vbc_bundle_target, m)?)?;
+    m.add_function(wrap_pyfunction!(emission_identity_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(verify_send_proof, m)?)?;
     m.add_function(wrap_pyfunction!(verify_send_proof_core, m)?)?;
     m.add_function(wrap_pyfunction!(is_initialized, m)?)?;
     m.add_function(wrap_pyfunction!(warm_jit, m)?)?;
     m.add_function(wrap_pyfunction!(is_jit_warm, m)?)?;
-    m.add_function(wrap_pyfunction!(set_carrier_preference, m)?)?;
-    m.add_function(wrap_pyfunction!(get_carrier_preference, m)?)?;
+    m.add_function(wrap_pyfunction!(declare_carriers, m)?)?;
+    m.add_function(wrap_pyfunction!(declared_carriers, m)?)?;
     // Crypto primitives
-    m.add_function(wrap_pyfunction!(compute_owner_proof, m)?)?;
     m.add_function(wrap_pyfunction!(derive_owner_auth_hash, m)?)?;
     m.add_function(wrap_pyfunction!(build_signing_message, m)?)?;
     m.add_function(wrap_pyfunction!(compute_genesis_state_id, m)?)?;
@@ -3037,6 +4082,9 @@ fn axiom_sdk_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(to_ldollar, m)?)?;
     m.add_function(wrap_pyfunction!(format_ldollar, m)?)?;
     m.add_function(wrap_pyfunction!(parse_ldollar, m)?)?;
+    m.add_function(wrap_pyfunction!(set_poll_timeout_secs, m)?)?;
+    m.add_function(wrap_pyfunction!(validator_stake_claim_atoms, m)?)?;
+    m.add_function(wrap_pyfunction!(validator_min_stake_atoms, m)?)?;
     // Constants
     m.add("SDK_VERSION", axiom_sdk_core::constants::SDK_VERSION)?;
     m.add("ATOMS_PER_AXC", axiom_sdk_core::constants::ATOMS_PER_AXC)?;

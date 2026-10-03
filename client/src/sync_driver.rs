@@ -3,12 +3,15 @@
 //! Two entry points:
 //!
 //! - [`run_sync`] — minimal driver for read-only / network-only Machines
-//!   (today: `NablaQueryTxidMachine`). Knows how to fulfil `NablaHttp`
+//!   (today: `NablaQueryTxidMachine`). Knows how to fulfil `NablaTcp`
 //!   and `Now`. Any other variant the Machine yields is rejected with a
 //!   fatal `InternalError` so drift between Machine yields and driver
 //!   capability surfaces immediately rather than silently.
 //!
-//! - [`run_sync_full`] — driver for action Machines (today: `SendMachine`).
+//! - [`run_sync_full`] — driver for action Machines. NOTE: no desktop
+//!   production path drives any Machine today (the 2c SendMachine cutover
+//!   was reverted; the live machines are the WASM generation driven by
+//!   sdk/wasm's run_async_full). This driver survives for tests/future use.
 //!   Adds the storage, deliver, sleep, NablaTcp, and Random arms by
 //!   taking the host environment bundle (storage, transport, platform,
 //!   deliver callback) explicitly.
@@ -36,7 +39,9 @@ where
     }
 }
 
-/// Drive a full-IO [`Machine`] (today: `SendMachine`) to completion.
+/// Drive a full-IO [`Machine`] to completion. (No desktop production
+/// caller today — the 2c SendMachine cutover was reverted; see
+/// AXIOM_DESIGN_SDK_Machines.md preamble.)
 ///
 /// `deliver` is the validator delivery callback — desktop callers pass
 /// a closure that hands off to KIDDO; alternative transports
@@ -75,11 +80,11 @@ fn execute_query<N: NablaTransport, P: Platform>(
     platform: &P,
 ) -> SdkResult<IoResult> {
     match req {
-        IoRequest::NablaHttp { address, method, path, body } => {
+        IoRequest::NablaTcp { address, payload } => {
             let resp = transport
-                .http_request(&address, method.as_str(), &path, &body)
+                .send_recv(&address, &payload)
                 .map_err(|e| e.message);
-            Ok(IoResult::NablaHttp(resp))
+            Ok(IoResult::NablaTcp(resp))
         }
         IoRequest::Now => Ok(IoResult::Now(platform.now_unix_secs())),
         other => Err(unsupported("run_sync", &other)),
@@ -100,12 +105,6 @@ where
     D: Fn(&str, &[u8]) -> SdkResult<()>,
 {
     Ok(match req {
-        IoRequest::NablaHttp { address, method, path, body } => {
-            let resp = transport
-                .http_request(&address, method.as_str(), &path, &body)
-                .map_err(|e| e.message);
-            IoResult::NablaHttp(resp)
-        }
         IoRequest::NablaTcp { address, payload } => {
             let resp = transport
                 .send_recv(&address, &payload)
@@ -137,32 +136,23 @@ where
             IoResult::Random(buf)
         }
         IoRequest::RunCl1 {
-            tx_json,
-            current_state_json,
-            prev_receipts_json,
-            fact_chain_json,
+            transaction,
+            current_state,
+            prev_receipts_cbor,
+            fact_chain_cbor,
+            fact_certificates,
             client_private_key,
         } => {
-            let tx_val: serde_json::Value = match serde_json::from_slice(&tx_json) {
-                Ok(v) => v,
-                Err(_) => serde_json::Value::Null,
-            };
-            let state_val: serde_json::Value =
-                match serde_json::from_slice(&current_state_json) {
-                    Ok(v) => v,
-                    Err(_) => serde_json::Value::Null,
-                };
-            // The Machine layer currently always sends None for both
-            // (machines/send.rs:385). When the Machine cutover wires real
-            // prev_receipts/fact_chain through this IoRequest, the field
-            // contents must be CBOR (one Receipt per slice for prev, raw
-            // FactChain CBOR for fact_chain) — NOT JSON, which corrupts
-            // byte strings into integer arrays (rule #13).
-            let prev_receipt_bytes: Vec<&[u8]> = prev_receipts_json
+            // KI#242 — the Core types arrive as-is. ⚠ WAS `tx_json` /
+            // `current_state_json` bytes re-parsed through `serde_json::Value`
+            // with a `Null` fallback on ANY parse error, so a malformed state
+            // ran CL1 on no state at all. prev_receipts / fact_chain are the
+            // wallet's stored CBOR blobs (one Receipt; one FactChain).
+            let prev_receipt_bytes: Vec<&[u8]> = prev_receipts_cbor
                 .as_deref()
                 .map(|b| vec![b])
                 .unwrap_or_default();
-            let fact_chain_bytes: Option<&[u8]> = fact_chain_json.as_deref();
+            let fact_chain_bytes: Option<&[u8]> = fact_chain_cbor.as_deref();
 
             eprintln!(
                 "[DRIVER-CL1-INPUT] prev_receipt_bytes.len={} (entries) fact_chain.len={}",
@@ -171,11 +161,12 @@ where
             );
             let proof = match crate::cl1::run_cl1(
                 None,
-                &tx_val,
-                &state_val,
+                &transaction,
+                current_state.as_ref(),
                 &prev_receipt_bytes,
                 fact_chain_bytes,
-                Some(&client_private_key),
+                &fact_certificates,
+                Some(&client_private_key), None,
             ) {
                 Ok(r) if r.accepted => {
                     eprintln!("[DRIVER-CL1-RESULT] accepted, proof.len={}", r.execution_proof.len());

@@ -30,8 +30,8 @@ debug = []
 dev-mode = ["axiom-core-logic/dev-mode"]
 
 [dependencies]
-axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-b77fd28a", default-features = false }
-axiom-denomination = { git = "https://github.com/AXIOM-Origin-Validator/axiom-lib", tag = "lib-v3.3.0", default-features = false }
+axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-d1e5cb67", default-features = false }
+axiom-denomination = { git = "https://github.com/AXIOM-Origin-Validator/axiom-lib", tag = "lib-v3.7.1", default-features = false }
 axiom-errors = { workspace = true }
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -43,3 +43,7 @@ tiny-keccak = { workspace = true }
 ciborium = { workspace = true }
 
 [dev-dependencies]
+# Integration tests link only the crate under test + dev-deps, so the
+# signing-message byte-equality gate needs Core's own message builder in scope.
+axiom-core-logic = { git = "https://github.com/AXIOM-Origin-Validator/axiom-core", tag = "core-d1e5cb67", default-features = false, features = ["std"] }
+hex = { workspace = true }
